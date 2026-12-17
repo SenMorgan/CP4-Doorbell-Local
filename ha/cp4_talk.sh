@@ -6,13 +6,15 @@
 # Usage (go2rtc.yaml, next to the video source of the same stream):
 #   cp4:
 #     - exec:/config/scripts/cp4_stream.sh
-#     - exec:/config/scripts/cp4_talk.sh s16le16k#backchannel=1
+#     - exec:/config/scripts/cp4_talk.sh#backchannel=1#audio=alaw/8000
 #     - ffmpeg:cp4#audio=opus
-# The argument is the audio format go2rtc writes to stdin; it must match the
-# source's #audio= (go2rtc 1.10 without #audio= sends PCML/16000):
-#   s16le16k  signed 16-bit little-endian, 16 kHz mono (go2rtc's default; best quality)
-#   pcma      A-law 8 kHz (the default of this script; use with #audio=alaw/8000)
+# Keep #audio=alaw/8000: a browser sends A-law over WebRTC and go2rtc does not
+# transcode the backchannel. Optional argument: the format go2rtc writes to
+# stdin, matching the source's #audio=:
+#   pcma      A-law 8 kHz (default; for browsers)
 #   pcmu      mu-law 8 kHz
+#   s16le16k  signed 16-bit little-endian, 16 kHz mono (only for senders that
+#             really send 16-bit PCM, not for a browser)
 # The ffmpeg:cp4#audio=opus source gives WebRTC viewers the camera's sound
 # (its AAC cannot be sent over WebRTC).
 #

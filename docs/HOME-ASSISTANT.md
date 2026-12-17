@@ -60,14 +60,15 @@ outdoor speaker. go2rtc does this through its backchannel:
 1. Copy `ha/cp4_talk.sh` to `/config/scripts/` and make it executable. It reads
    the same `cp4_host` and `cp4_video_key` from `secrets.yaml`.
 2. Add it as a second source of the stream, as in `ha/go2rtc.example.yaml`.
-   The argument is the format go2rtc sends: go2rtc 1.10 sends PCML/16000
-   (`s16le16k`) unless the source has `#audio=`; with `#audio=alaw/8000` leave
-   the argument out (`pcma`). The third source gives WebRTC viewers the camera's
-   sound, which is AAC and cannot be sent over WebRTC as is:
+   Keep `#audio=alaw/8000`: a browser sends A-law over WebRTC and go2rtc does
+   not transcode the backchannel, so other formats get no audio from a
+   browser. A-law is the script's default format (`pcma`, no argument). The
+   third source gives WebRTC viewers the camera's sound, which is AAC and
+   cannot be sent over WebRTC as is:
    ```yaml
    cp4:
      - exec:/config/scripts/cp4_stream.sh
-     - exec:/config/scripts/cp4_talk.sh s16le16k#backchannel=1
+     - exec:/config/scripts/cp4_talk.sh#backchannel=1#audio=alaw/8000
      - ffmpeg:cp4#audio=opus
    ```
 3. Open the stream in a player with a microphone button (for example the
