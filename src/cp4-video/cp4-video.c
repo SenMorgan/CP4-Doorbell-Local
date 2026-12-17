@@ -1,12 +1,13 @@
 /*
  * cp4-video: local HTTP video server for the EZVIZ CP4 (CP4 V5.3.3 build 251118).
- * Serves the stock encoder output as /<key>/live.ps, live.ts and sub.ts.
+ * Serves the stock encoder output as /<key>/live.ps, live.ts and sub.ts, and
+ * plays audio posted to /<key>/talk on the outdoor speaker.
  * Usage: cp4-video PORT BIND_IP KEYFILE   (the access key is required)
  *
  * Based on the video server proof of concept from cp4re by Tarun (@ptaru),
  * https://github.com/ptaru/cp4re (tools/video_server/cp4-video.c), MIT License,
  * Copyright (c) 2026 EZVIZ CP4 Reverse Engineering contributors.
- * Added here: MPEG-TS remux, decrypted 720p sub stream, access key.
+ * Added here: MPEG-TS remux, decrypted 720p sub stream, access key, talk.
  */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
@@ -19,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/shm.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -28,7 +31,8 @@
 #include <dirent.h>
 #include "cp4aes.h"
 
-/* Exact CP4 V5.3.3 build 251118 layout; never write media/control segments. */
+/* Exact CP4 V5.3.3 build 251118 layout. The media segment is never written;
+ * the control segment only in its talk ring, and only during a talk session. */
 #define ARENA_KEY 0x650100c1
 #define CONTROL_KEY 0x640100c1
 #define RING_SIZE 0x400000u
@@ -50,6 +54,34 @@
 #define EZDSP_KEY 0x19e5c8         /* first 16 bytes = AES key */
 #define EZDSP_AES_FLAG 0x1a1760    /* int32, 1 = video encrypted */
 #define QUEUE (1024*1024)
+/* Talk (POST /<key>/talk). ezdsp plays raw s16 16 kHz frames from a ring in
+ * the control segment while its talk flag is set: write index (0..49) at
+ * TALK_WIDX, 50 slots of {int32 length, payload <= 1020 bytes}. The flag and
+ * the speaker amplifier are switched by the guardian, without ezdsp's command
+ * channel (that channel has no cross-process lock and is used by ezapp).
+ * There is no echo cancellation on this path: while talking, live.ts and
+ * sub.ts carry silent AAC instead of the microphone (half duplex). */
+#define EZDSP_TALK 0x1a928cu       /* int32 talk flag read by the audio-out thread */
+#define EZDSP_TALK_ENC 0x1ca6d8u   /* int32 set together with it by the stock talk start */
+#define AMP_PIN 40                 /* outdoor speaker amplifier, active high */
+#define GPIO_SET 0x40044704u       /* /dev/hikio: {pin, value} */
+#define GPIO_GET 0x80044703u       /* /dev/hikio: {pin, -> value} */
+#define TALK_WIDX 0x53c
+#define TALK_SLOT0 0x544
+#define TALK_SLOTS 50u
+#define TALK_SLOT_SIZE 1024
+#define TALK_FRAME 320             /* 20 ms at 16 kHz */
+#define TALK_FIFO 16000            /* 1 s */
+#define TALK_PREBUF (16*200)       /* start (and restart after an underrun) at 200 ms */
+#define TALK_MAXBUF (16*300)       /* drop the oldest audio beyond 300 ms */
+#define TALK_LEAD 5                /* frames handed to the DSP ahead of time: it takes
+                                      one per pass and sleeps 20 ms when the ring is empty */
+#define TALK_TAIL 3                /* silent frames after the audio, before the amplifier goes off
+                                      (an output left at a non-zero level clicks at the next start) */
+#define TALK_IDLE_MS 3000
+#define TALK_STATE "/tmp/cp4-talk.state"     /* 1/0, read by cp4-mqtt */
+#define TALK_VOLUME "/tmp/cp4-talk-volume"   /* 0..100, written by cp4-mqtt */
+#define TALK_VOLUME_DEFAULT 100              /* 0 mute, 50 unchanged, 100 = x4 (+12 dB, limited) */
 static volatile sig_atomic_t stopping;
 static void stop(int sig) { (void)sig; stopping = 1; }
 static uint64_t now_ms(void) {
@@ -71,8 +103,29 @@ static int find_proc(const char *name) {
     }
     closedir(d); return pid;
 }
-/* The guardian owns the only writable process-memory FD. This service owns
- * the sleep hold exclusively: release/EOF restores sleep permission to 1. */
+static int exe_is(int pid,const char *md5) {
+    char cmd[64], hash[80]={0}; if(pid<=0) return 0;
+    snprintf(cmd,sizeof cmd,"md5sum /proc/%d/exe",pid);
+    FILE *fp=popen(cmd,"r"); if(!fp) return 0;
+    if(!fgets(hash,sizeof hash,fp)) hash[0]=0;
+    pclose(fp);
+    return !strncmp(hash,md5,32);
+}
+static int gpio_set(int hk,uint32_t pin,uint32_t v) {uint32_t a[2]={pin,v};return ioctl(hk,GPIO_SET,a);}
+static int gpio_get(int hk,uint32_t pin) {uint32_t a[2]={pin,0xff};return ioctl(hk,GPIO_GET,a)==-1?-1:(int)a[1];}
+/* Talk on/off. Flags in the stock order: talk, then encoder. The amplifier is
+ * switched while the output is settled (100 ms after the flags on the way in,
+ * before them on the way out), which keeps the switching click out. */
+static int talk_switch(int dsp,int hk,uint32_t on) {
+    int ok=1;
+    if(!on&&gpio_set(hk,AMP_PIN,0)==-1) ok=0;
+    if(pwrite(dsp,&on,4,EZDSP_TALK)!=4||pwrite(dsp,&on,4,EZDSP_TALK_ENC)!=4) ok=0;
+    if(on) {usleep(100000); if(gpio_set(hk,AMP_PIN,1)==-1) ok=0;}
+    return ok;
+}
+/* The guardian owns the only writable process-memory FDs. This service owns
+ * the sleep hold exclusively: release/EOF restores sleep permission to 1.
+ * It also owns the talk state: 'T'/'t' switch it, EOF switches it off. */
 static int guardian(int *command, int *reply) {
     int p[2], a[2]; if(pipe(p)||pipe(a)) return -1;
     pid_t child=fork(); if(child<0) return -1;
@@ -80,12 +133,15 @@ static int guardian(int *command, int *reply) {
     close(p[1]);close(a[0]);
     signal(SIGINT,SIG_IGN);signal(SIGTERM,SIG_IGN);signal(SIGHUP,SIG_IGN);
     int mem=-1; uint32_t saved=1; int held=0;
+    int dsp=-1, hk=-1, talk=0;
     for(;;) {
-        struct pollfd f={p[0],POLLIN,0}; int rc=poll(&f,1,2000);
+        struct pollfd f={p[0],POLLIN,0}; int rc=poll(&f,1,talk?500:2000);
         if(rc<0 && errno==EINTR) continue;
         if(rc==0) {
             uint32_t zero=0;
             if(held && pwrite(mem,&zero,4,SLEEP_ADDR)!=4) break;
+            /* ezapp switches the amplifier off after its own sounds. */
+            if(talk && gpio_get(hk,AMP_PIN)==0) gpio_set(hk,AMP_PIN,1);
             continue;
         }
         char cmd; if(read(p[0],&cmd,1)!=1) break;
@@ -110,9 +166,25 @@ static int guardian(int *command, int *reply) {
         } else if(cmd=='R'&&held) {
             if(pwrite(mem,&saved,4,SLEEP_ADDR)!=4) ok=0;
             if(ok) {held=0;close(mem);mem=-1;}
+        } else if(cmd=='T'&&!talk) {
+            int pid=find_proc("/bin/ezdsp"); char path[64]; uint32_t v=1;
+            if(!exe_is(pid,EZDSP_MD5)) ok=0;
+            snprintf(path,sizeof path,"/proc/%d/mem",pid);
+            if(ok&&((dsp=open(path,O_RDWR))<0||(hk=open("/dev/hikio",O_RDWR))<0)) ok=0;
+            /* A set flag means the vendor app is talking: leave it alone. */
+            if(ok&&(pread(dsp,&v,4,EZDSP_TALK)!=4||v!=0)) ok=0;
+            if(ok) {talk=1; if(!talk_switch(dsp,hk,1)) ok=0;}
+            if(!ok) {
+                if(talk) talk_switch(dsp,hk,0);
+                talk=0; if(dsp>=0)close(dsp); if(hk>=0)close(hk); dsp=hk=-1;
+            }
+        } else if(cmd=='t'&&talk) {
+            if(!talk_switch(dsp,hk,0)) ok=0;
+            talk=0; close(dsp); close(hk); dsp=hk=-1;
         }
         if(write(a[1],&ok,1)!=1) break;
     }
+    if(talk) talk_switch(dsp,hk,0);
     if(held) pwrite(mem,&saved,4,SLEEP_ADDR);
     _exit(0);
 }
@@ -138,17 +210,26 @@ typedef struct {
     uint8_t *au; size_t aulen, auhl; uint64_t auscr; int auscr_ok;
     uint32_t r3pos, r3ts; int r3on; uint64_t r3seen;
 } Ts;
+/* One talk request: body framing (Content-Length, chunked, or until EOF) and
+ * input codec: 0 A-law 8 kHz, 1 mu-law 8 kHz, 2 s16le 16 kHz. */
 typedef struct {
-    int fd, stream, aligned, primed;
+    int codec, vol, expect, chunked, cstate, cext, done, has_carry;
+    int64_t clen; uint64_t left; uint8_t carry; int16_t prev;
+} Talk;
+typedef struct {
+    int fd, stream, aligned, primed, fin;
     size_t len, sent, request_len;
     char request[2048];
     unsigned char *queue;
     uint64_t since;
     Ts *ts;
+    Talk *talk;
 } Client;
 static void disconnect(Client *c) {
-    close(c->fd); free(c->queue); if(c->ts) free(c->ts->au); free(c->ts); memset(c,0,sizeof *c);c->fd=-1;
+    close(c->fd); free(c->queue); if(c->ts) free(c->ts->au); free(c->ts); free(c->talk);
+    memset(c,0,sizeof *c);c->fd=-1;
 }
+static int talk_on;                /* the DSP is in talk mode (session or draining) */
 static int enqueue(Client *c,const void *data,size_t n) {
     if(c->sent) {memmove(c->queue,c->queue+c->sent,c->len-c->sent);c->len-=c->sent;c->sent=0;}
     if(n>QUEUE-c->len) return -1;
@@ -260,6 +341,33 @@ static int au_flush(Client *c) {
     }
     t->aulen=0; return rc;
 }
+/* Half duplex: replace every ADTS frame of an audio PES with a silent mono
+ * AAC-LC frame (same header, new length), keeping the PES timing. Anything
+ * that does not parse as mono ADTS is dropped, never passed through. */
+static int ts_audio_silent(Client *c,const uint8_t *u,size_t n,size_t hl) {
+    static const uint8_t silence[4]={0x01,0x18,0x20,0x07};
+    static uint8_t o[6+65536];
+    size_t ol=hl, i=hl;
+    memcpy(o,u,hl);
+    while(i+7<=n&&u[i]==0xff&&(u[i+1]&0xf6)==0xf0) {
+        size_t fl=((size_t)(u[i+3]&3)<<11)|((size_t)u[i+4]<<3)|(u[i+5]>>5);
+        int ch=((u[i+2]&1)<<2)|(u[i+3]>>6);
+        if(fl<7||i+fl>n||ch!=1) return 0;
+        size_t nl=7+sizeof silence;
+        if(ol+nl>sizeof o) return 0;
+        memcpy(o+ol,u+i,7);
+        o[ol+1]|=1;                                /* no CRC */
+        o[ol+3]=(uint8_t)((o[ol+3]&0xfc)|(nl>>11));
+        o[ol+4]=(uint8_t)(nl>>3);
+        o[ol+5]=(uint8_t)(((nl&7)<<5)|(o[ol+5]&0x1f));
+        o[ol+6]&=0xfc;                             /* one raw data block */
+        memcpy(o+ol+7,silence,sizeof silence);
+        ol+=nl; i+=fl;
+    }
+    if(ol==hl) return 0;
+    o[4]=(uint8_t)((ol-6)>>8); o[5]=(uint8_t)(ol-6);
+    return ts_write(c,PID_AUD,1,&c->ts->cc_a,o,ol,0,0);
+}
 static int ts_unit(Client *c,uint8_t *u,size_t n) {
     Ts *t=c->ts; uint8_t sid=u[3];
     if(sid==0xbc&&n>=12) {                     /* PSM: learn the video codec */
@@ -281,7 +389,7 @@ static int ts_unit(Client *c,uint8_t *u,size_t n) {
     if((sid!=0xe0&&sid!=0xc0)||n<9) return 0;
     size_t hl=9+(size_t)u[8]; if(hl>n) return 0;
     int has_pts=(u[7]&0x80)!=0;
-    if(sid==0xc0) return ts_write(c,PID_AUD,1,&t->cc_a,u,n,0,0);
+    if(sid==0xc0) return talk_on?ts_audio_silent(c,u,n,hl):ts_write(c,PID_AUD,1,&t->cc_a,u,n,0,0);
     if(t->sub) {
         if(has_pts) {
             int rc=au_flush(c); if(rc) return rc;
@@ -440,15 +548,205 @@ static int load_access_key(const char *path) {
     for(size_t i=0;i<len;i++) if(!((b[i]>='0'&&b[i]<='9')||(b[i]>='a'&&b[i]<='f')||(b[i]>='A'&&b[i]<='F'))) return -1;
     memcpy(access_key,b,len); access_key[len]=0; access_len=len; return 0;
 }
-/* "GET /<key>/<name> HTTP/1." with a constant-time key compare. */
-static int want_path(const char *req,const char *name) {
-    const char *p=req; size_t ln=strlen(name);
-    if(!access_len||strncmp(p,"GET /",5)) return 0; p+=5;
+/* "<METHOD> /<key>/" with a constant-time key compare; returns what follows. */
+static const char *keyed(const char *req,const char *method) {
+    size_t ml=strlen(method);
+    if(!access_len||strncmp(req,method,ml)||strncmp(req+ml," /",2)) return NULL;
+    const char *p=req+ml+2;
     unsigned diff=0; size_t i=0;
     for(;i<access_len&&p[i];i++) diff|=(unsigned)(p[i]^access_key[i]);
-    if(i<access_len||diff||p[access_len]!='/') return 0;
-    p+=access_len+1;
-    return !strncmp(p,name,ln)&&!strncmp(p+ln," HTTP/1.",8);
+    if(i<access_len||diff||p[access_len]!='/') return NULL;
+    return p+access_len+1;
+}
+/* "GET /<key>/<name> HTTP/1." */
+static int want_path(const char *req,const char *name) {
+    const char *p=keyed(req,"GET"); size_t ln=strlen(name);
+    return p&&!strncmp(p,name,ln)&&!strncmp(p+ln," HTTP/1.",8);
+}
+/* "POST (or PUT) /<key>/talk[?codec=pcma|pcmu|s16le16k][&volume=0..100] HTTP/1.x"
+ * plus its headers. 1 talk request, 0 not one, -1 talk request with bad values. */
+static int talk_request(const char *req,Talk *t) {
+    const char *p=keyed(req,"POST"); if(!p) p=keyed(req,"PUT");
+    if(!p||strncmp(p,"talk",4)||(p[4]!=' '&&p[4]!='?')) return 0;
+    memset(t,0,sizeof *t); t->vol=-1; t->clen=-1; p+=4;
+    if(*p=='?') {
+        p++;
+        while(*p&&*p!=' ') {
+            const char *e=p+strcspn(p,"& \r\n");
+            if(!strncmp(p,"codec=",6)) {
+                const char *v=p+6; size_t l=(size_t)(e-v);
+                if(l==4&&!strncmp(v,"pcma",4)) t->codec=0;
+                else if(l==4&&!strncmp(v,"pcmu",4)) t->codec=1;
+                else if(l==8&&!strncmp(v,"s16le16k",8)) t->codec=2;
+                else return -1;
+            } else if(!strncmp(p,"volume=",7)) {
+                char *end; long v=strtol(p+7,&end,10);
+                if(end==p+7||end!=e||v<0||v>100) return -1;
+                t->vol=(int)v;
+            }
+            if(*e!='&'&&*e!=' ') return -1;
+            p=*e=='&'?e+1:e;
+        }
+    }
+    if(strncmp(p," HTTP/1.",8)) return -1;
+    for(const char *h=strstr(p,"\r\n");h&&h[2]!='\r';h=strstr(h+2,"\r\n")) {
+        const char *l=h+2; size_t len=strcspn(l,"\r\n");
+        if(!strncasecmp(l,"content-length:",15)) t->clen=strtoll(l+15,NULL,10);
+        else if(!strncasecmp(l,"transfer-encoding:",18)&&memmem(l,len,"chunked",7)) t->chunked=1;
+        else if(!strncasecmp(l,"expect:",7)&&memmem(l,len,"100-continue",12)) t->expect=1;
+    }
+    if(t->chunked) t->clen=-1;
+    return 1;
+}
+/* Talk pipeline: decoded audio goes to a 16 kHz FIFO; after the start buffer,
+ * frames leave it for the DSP ring, which is kept TALK_LEAD frames ahead. */
+static int16_t tfifo[TALK_FIFO]; static size_t thead, tn;
+static int talk_owner=-1, talk_draining, talk_playing, talk_ahead, talk_tail, talk_vol=TALK_VOLUME_DEFAULT, talk_vol_fixed;
+static uint64_t talk_due, talk_rx, talk_vol_read, talk_last_frame;
+static unsigned talk_frames, talk_underruns, talk_dropped, talk_gap_max, talk_gaps[3];
+static uint8_t *talkctl;
+static int16_t alaw(uint8_t a) {
+    a^=0x55; int t=(a&15)<<4, s=(a&0x70)>>4;
+    t+=s?0x108:8; if(s>1) t<<=s-1;
+    return (int16_t)((a&0x80)?t:-t);
+}
+static int16_t ulaw(uint8_t u) {
+    u=(uint8_t)~u; int t=(((u&15)<<3)+0x84)<<((u&0x70)>>4);
+    return (int16_t)((u&0x80)?0x84-t:t-0x84);
+}
+static void fifo_push(int16_t s) {
+    if(tn==TALK_FIFO) {thead=(thead+1)%TALK_FIFO;tn--;}
+    tfifo[(thead+tn)%TALK_FIFO]=s; tn++;
+}
+static void talk_payload(Talk *t,const uint8_t *p,size_t n) {
+    for(size_t i=0;i<n;i++) {
+        if(t->codec==2) {
+            if(t->has_carry) {fifo_push((int16_t)(t->carry|p[i]<<8));t->has_carry=0;}
+            else {t->carry=p[i];t->has_carry=1;}
+            continue;
+        }
+        int16_t x=t->codec?ulaw(p[i]):alaw(p[i]);   /* 8 -> 16 kHz: midpoint, sample */
+        fifo_push((int16_t)((t->prev+x)/2)); fifo_push(x); t->prev=x;
+    }
+}
+/* Unframe the body; sets t->done at its end (or on a broken chunk header). */
+static void talk_body(Talk *t,const uint8_t *p,size_t n) {
+    while(n&&!t->done) {
+        if(!t->chunked) {
+            size_t k=n; if(t->clen>=0&&(int64_t)k>t->clen) k=(size_t)t->clen;
+            talk_payload(t,p,k); p+=k; n-=k;
+            if(t->clen>=0&&!(t->clen-=(int64_t)k)) t->done=1;
+        } else if(t->cstate==0) {                  /* chunk size line */
+            uint8_t ch=*p++; n--;
+            int d=ch>='0'&&ch<='9'?ch-'0':ch>='a'&&ch<='f'?ch-'a'+10:ch>='A'&&ch<='F'?ch-'A'+10:-1;
+            if(ch=='\n') {if(!t->left) t->done=1; else t->cstate=1;}
+            else if(d<0) t->cext=1;
+            else if(!t->cext) {t->left=t->left*16+(uint64_t)d; if(t->left>(1u<<24)) t->done=1;}
+        } else if(t->cstate==1) {                  /* chunk data */
+            size_t k=n; if(k>t->left) k=(size_t)t->left;
+            talk_payload(t,p,k); p+=k; n-=k; t->left-=k;
+            if(!t->left) t->cstate=2;
+        } else {                                   /* CRLF after the data */
+            uint8_t ch=*p++; n--;
+            if(ch=='\n') {t->cstate=0;t->cext=0;t->left=0;}
+        }
+    }
+}
+static void talk_state(int on) {
+    int f=open(TALK_STATE,O_WRONLY|O_CREAT|O_TRUNC,0644);
+    if(f<0) return;
+    if(write(f,on?"1\n":"0\n",2)!=2) {}
+    close(f);
+}
+static void talk_volume_file(uint64_t now) {
+    if(talk_vol_fixed||now-talk_vol_read<1000) return;
+    talk_vol_read=now;
+    char b[16]={0}; int f=open(TALK_VOLUME,O_RDONLY); if(f<0) return;
+    ssize_t n=read(f,b,sizeof b-1); close(f);
+    if(n>0) {int v=atoi(b); if(v>=0&&v<=100) talk_vol=v;}
+}
+/* Gain in 1/256: volume 0..50 linear up to x1, 50..100 exponential up to x4. */
+static int32_t talk_gain(int vol) {
+    if(vol<=50) return vol*256/50;
+    int32_t g=256; for(int v=50;v<vol;v+=5) g=g*294/256;  /* +1.2 dB per 5 */
+    return g;
+}
+/* Soft limiter: linear below 20000, then compressed towards full scale. */
+static int16_t talk_limit(int32_t s) {
+    int32_t a=s<0?-s:s;
+    if(a>20000) {a-=20000; a=20000+a*12767/(a+12767);}
+    return (int16_t)(s<0?-a:a);
+}
+static void talk_frame(void) {
+    int16_t pcm[TALK_FRAME]; size_t k=tn<TALK_FRAME?tn:TALK_FRAME;
+    int32_t g=talk_gain(talk_vol);
+    for(size_t i=0;i<TALK_FRAME;i++) {
+        int32_t s=0;
+        if(i<k) {s=tfifo[thead]*g/256; thead=(thead+1)%TALK_FIFO;}
+        pcm[i]=talk_limit(s);
+    }
+    tn-=k; talk_last_frame=now_ms();
+    volatile uint32_t *wi=(volatile uint32_t *)(talkctl+TALK_WIDX);
+    uint32_t s=*wi; if(s>=TALK_SLOTS) s=0;
+    uint8_t *slot=talkctl+TALK_SLOT0+s*TALK_SLOT_SIZE; uint32_t len=sizeof pcm;
+    memcpy(slot,&len,4); memcpy(slot+4,pcm,len);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    *wi=(s+1)%TALK_SLOTS;
+}
+static void talk_tick(uint64_t now) {
+    if(!talk_on) return;
+    talk_volume_file(now);
+    if(now>talk_due+200) {talk_due=now; talk_ahead=0;}   /* scheduling gap: the DSP ran dry */
+    while(now>=talk_due) {
+        talk_due+=20;
+        if(talk_ahead>0) talk_ahead--;               /* the DSP plays one frame per 20 ms */
+        while(tn>TALK_MAXBUF) {thead=(thead+1)%TALK_FIFO;tn--;talk_dropped++;}
+        if(!talk_playing&&tn>=(talk_draining?1:TALK_PREBUF)) talk_playing=1;
+        if(!talk_playing) continue;
+        /* Keep TALK_LEAD frames queued in the DSP ring; the FIFO and that queue
+         * together absorb input jitter. Audible underrun only when both are empty. */
+        while(talk_ahead<TALK_LEAD&&(tn>=TALK_FRAME||(talk_draining&&(tn||talk_tail<TALK_TAIL)))) {
+            if(!tn) talk_tail++;                     /* trailing silence: output back to zero */
+            talk_frame();talk_frames++;talk_ahead++;
+        }
+        if(!talk_ahead&&!talk_draining) {talk_playing=0;talk_underruns++;}   /* rebuffer */
+    }
+}
+static int talk_start(int command,int reply) {
+    int id=shmget(CONTROL_KEY,1,0); struct shmid_ds info;
+    if(id<0||shmctl(id,IPC_STAT,&info)||info.shm_segsz<CONTROL_MIN) return -1;
+    talkctl=shmat(id,NULL,0); if(talkctl==(void*)-1) {talkctl=NULL;return -1;}
+    if(!hold_command(command,reply,'T')) {shmdt(talkctl);talkctl=NULL;return -1;}
+    /* Silence every slot (only once the guardian has confirmed that nobody else
+     * is talking): the DSP reads a slot only after the write index moves. */
+    for(uint32_t s=0;s<TALK_SLOTS;s++) {
+        uint8_t *slot=talkctl+TALK_SLOT0+s*TALK_SLOT_SIZE; uint32_t len=TALK_FRAME*2;
+        memset(slot+4,0,len); memcpy(slot,&len,4);
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    talk_on=1; talk_draining=0; talk_playing=0; talk_ahead=0; talk_tail=0; thead=tn=0; talk_vol_read=0;
+    talk_frames=talk_underruns=talk_dropped=talk_gap_max=0; memset(talk_gaps,0,sizeof talk_gaps);
+    talk_state(1); fprintf(stderr,"talk on\n");
+    return 0;
+}
+static void talk_stop(int command,int reply) {
+    if(!talk_on) return;
+    if(!hold_command(command,reply,'t')) fprintf(stderr,"talk off failed\n");
+    shmdt(talkctl); talkctl=NULL; talk_on=0; talk_owner=-1; tn=0;
+    talk_state(0);
+    fprintf(stderr,"talk off: %u frames, %u underruns, %u samples dropped, volume %d; "
+            "input gaps max %u ms, >60 ms %u, >120 ms %u, >200 ms %u\n",talk_frames,talk_underruns,talk_dropped,
+            talk_vol,talk_gap_max,talk_gaps[0],talk_gaps[1],talk_gaps[2]);
+}
+/* End of a talk request: answer 200 and close once it is sent. */
+static void talk_finish(Client *c,const char *why) {
+    char h[128]; int n=snprintf(h,sizeof h,"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n%s\n",why);
+    enqueue(c,h,(size_t)n); c->fin=1;
+}
+static void reply_close(Client *c,const char *status) {
+    char h[160]; int n=snprintf(h,sizeof h,"HTTP/1.0 %s\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n",status);
+    if(send(c->fd,h,(size_t)n,MSG_NOSIGNAL)<0) {}
+    disconnect(c);
 }
 int main(int argc,char **argv) {
     if(argc!=4) {fprintf(stderr,"usage: cp4-video PORT BIND_IP KEYFILE\n");return 2;}
@@ -476,7 +774,8 @@ int main(int argc,char **argv) {
         fprintf(stderr,"cannot acquire verified sleep hold; refusing startup\n");
         close(listener);close(command);close(reply);waitpid(guard,NULL,0);return 1;
     }
-    fprintf(stderr,"cp4-video listening %s:%d GET /<key>/live.ps|live.ts|sub.ts\n",bind_ip,port);
+    talk_state(0);
+    fprintf(stderr,"cp4-video listening %s:%d GET /<key>/live.ps|live.ts|sub.ts, POST /<key>/talk\n",bind_ip,port);
     while(!stopping) {
         if(waitpid(guard,NULL,WNOHANG)==guard) {
             fprintf(stderr,"sleep guardian exited; closing streams\n");break;
@@ -484,7 +783,7 @@ int main(int argc,char **argv) {
         struct pollfd f[CLIENTS+1];f[0]=(struct pollfd){listener,POLLIN,0};
         for(int i=0;i<CLIENTS;i++) f[i+1]=(struct pollfd){clients[i].fd,
             POLLIN|(clients[i].len>clients[i].sent?POLLOUT:0),0};
-        if(poll(f,CLIENTS+1,20)<0 && errno!=EINTR) break;
+        if(poll(f,CLIENTS+1,talk_on?10:20)<0 && errno!=EINTR) break;
         uint64_t now=now_ms();
         if(f[0].revents&POLLIN) {
             int fd=accept(listener,NULL,NULL),slot=-1;
@@ -506,10 +805,43 @@ int main(int argc,char **argv) {
             if(re&POLLIN) {
                 char buf[1024];ssize_t n=recv(c->fd,buf,sizeof buf,0);
                 if(n==0 || (n<0 && errno!=EAGAIN && errno!=EINTR)) {disconnect(c);continue;}
-                if(n>0&&!c->stream) {
+                if(n>0&&c->talk) {
+                    if(!c->fin) {
+                        unsigned gap=(unsigned)(now-talk_rx);
+                        if(gap>talk_gap_max) talk_gap_max=gap;
+                        talk_gaps[0]+=gap>60; talk_gaps[1]+=gap>120; talk_gaps[2]+=gap>200;
+                        talk_rx=now; talk_body(c->talk,(uint8_t *)buf,(size_t)n);
+                        if(c->talk->done) talk_finish(c,"ok");
+                    }
+                } else if(n>0&&!c->stream) {
                     if((size_t)n>=sizeof(c->request)-c->request_len) {disconnect(c);continue;}
                     memcpy(c->request+c->request_len,buf,n);c->request_len+=n;c->request[c->request_len]=0;
                     if(strstr(c->request,"\r\n\r\n")) {
+                        Talk tq; int tr=talk_request(c->request,&tq);
+                        if(tr<0) {reply_close(c,"400 Bad Request");continue;}
+                        if(tr>0) {
+                            if(!held) {
+                                if(!hold_command(command,reply,'H')) {reply_close(c,"503 Service Unavailable");continue;}
+                                held=1;fprintf(stderr,"sleep hold acquired\n");
+                            }
+                            /* One session at a time: a new one replaces the old one. */
+                            if(talk_owner>=0&&talk_owner!=i&&clients[talk_owner].talk) {
+                                fprintf(stderr,"talk preempted\n"); reply_close(&clients[talk_owner],"409 Conflict");
+                            }
+                            if(!talk_on&&talk_start(command,reply)) {reply_close(c,"503 Service Unavailable");continue;}
+                            if(!(c->talk=malloc(sizeof tq))) {reply_close(c,"503 Service Unavailable");continue;}
+                            *c->talk=tq; talk_owner=i; talk_draining=0; talk_playing=0; talk_ahead=0; talk_tail=0; thead=tn=0;
+                            talk_vol_fixed=tq.vol>=0; if(talk_vol_fixed) talk_vol=tq.vol;
+                            c->stream=1; c->aligned=1; c->primed=1; ever_connected=1; talk_rx=now;
+                            if(tq.expect) enqueue(c,"HTTP/1.1 100 Continue\r\n\r\n",25);
+                            char *body=strstr(c->request,"\r\n\r\n")+4;
+                            size_t blen=c->request_len-(size_t)(body-c->request);
+                            c->request_len=0;
+                            if(!tq.chunked&&tq.clen==0) c->talk->done=1;
+                            if(blen) talk_body(c->talk,(uint8_t *)body,blen);
+                            if(c->talk->done) talk_finish(c,"ok");
+                            continue;
+                        }
                         int want_sub=want_path(c->request,"sub.ts");
                         int want_ts=want_sub||want_path(c->request,"live.ts");
                         if(!want_ts&&!want_path(c->request,"live.ps")) {disconnect(c);continue;}
@@ -539,9 +871,18 @@ int main(int argc,char **argv) {
                 if(n>0) {c->sent+=n;c->since=now;}
                 else if(n<0&&errno!=EAGAIN&&errno!=EINTR) {disconnect(c);continue;}
             }
+            if(c->fin&&c->len==c->sent) {disconnect(c);continue;}
+            if(c->talk&&!c->fin&&now-talk_rx>TALK_IDLE_MS) talk_finish(c,"idle");
             if((!c->stream||c->len>c->sent)&&now-c->since>5000)disconnect(c);
         }
-        int active=0;for(int i=0;i<CLIENTS;i++)active+=clients[i].fd>=0&&clients[i].stream;
+        /* The session ends when its request is complete or its client is gone;
+         * the buffered audio still plays out, then the DSP leaves talk mode. */
+        if(talk_on&&!talk_draining&&(talk_owner<0||clients[talk_owner].fd<0||!clients[talk_owner].talk||
+                                     clients[talk_owner].talk->done||clients[talk_owner].fin)) talk_draining=1;
+        talk_tick(now);
+        /* Leave talk mode only after the DSP has played the ring out. */
+        if(talk_on&&talk_draining&&!tn&&now-talk_last_frame>=400) talk_stop(command,reply);
+        int active=talk_on;for(int i=0;i<CLIENTS;i++)active+=clients[i].fd>=0&&clients[i].stream;
         if(!active) {
             positioned=0;
             if(held) {
@@ -584,12 +925,13 @@ int main(int argc,char **argv) {
             size_t n=available;if(n>sizeof data)n=sizeof data;
             if(n>RING_SIZE-read_at)n=RING_SIZE-read_at;
             memcpy(data,arena+8+read_at,n);
-            for(int i=0;i<CLIENTS;i++)if(clients[i].fd>=0&&clients[i].stream&&!(clients[i].ts&&clients[i].ts->sub))
+            for(int i=0;i<CLIENTS;i++)if(clients[i].fd>=0&&clients[i].stream&&!clients[i].talk&&!(clients[i].ts&&clients[i].ts->sub))
                 if(stream_data(&clients[i],data,n))disconnect(&clients[i]);
             read_at=(read_at+n)&(RING_SIZE-1);available-=n;
         }
     }
     for(int i=0;i<CLIENTS;i++)if(clients[i].fd>=0)disconnect(&clients[i]);
+    talk_stop(command,reply);
     close(listener);if(arena)shmdt(arena);if(control)shmdt(control);
     close(command);close(reply);waitpid(guard,NULL,0);return 0;
 }

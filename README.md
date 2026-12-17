@@ -7,16 +7,23 @@ small services to the unmodified vendor firmware:
 - **cp4-mqtt**: reports the doorbell to Home Assistant over MQTT with
   auto-discovery: doorbell and Home button events, motion, wake reason,
   battery, temperature, charging, Wi-Fi signal, night mode, screen state and
-  a daily network-wake counter.
+  a daily network-wake counter; talk state and talk volume.
 - **cp4-video**: serves the camera's live streams over HTTP as MPEG-TS
   (main 1728×1080 HEVC + AAC, sub 1280×720), protected by an access key.
-  go2rtc consumes them natively: no transcoding.
+  go2rtc consumes them natively: no transcoding. It also plays audio from
+  Home Assistant on the outdoor speaker (two-way audio through the go2rtc
+  backchannel, half duplex).
 
 The vendor apps (`ezapp`, `ezdsp`) stay byte-for-byte unchanged. Both
-services only **read** their memory, with one exception: while a stream is
-being watched, and for about 10 s after it starts, `cp4-video` holds a
-single word in `ezapp` that keeps the camera from going to sleep, then sets
-it back to its normal value. The optional
+services only **read** their memory, with two exceptions in `cp4-video`:
+- while a stream is being watched or audio is playing, and for about 10 s
+  after it starts, it holds a single word in `ezapp` that keeps the camera
+  from going to sleep, then sets it back to its normal value;
+- during a talk session it switches `ezdsp`'s two talk flags and the speaker
+  amplifier, and writes the audio into `ezdsp`'s talk ring. Everything is
+  switched back when the session ends.
+
+The optional
 `tools/cp4_sub_codec.sh` is the one tool that writes a setting. The services
 start after the vendor apps,
 in the background. If they fail, the camera still works as before.
@@ -39,7 +46,7 @@ Used daily on one doorbell. Tested **only** with this firmware:
 Memory addresses depend on the build. Both services check these MD5s before
 touching vendor memory: on any other build `cp4-mqtt` reports only the wake
 reason, and `cp4-video` refuses to start (it checks `ezdsp` when the sub
-stream is requested). Porting to another build means
+stream or talking is requested). Porting to another build means
 finding the addresses again.
 
 ## How it works
@@ -50,8 +57,9 @@ finding the addresses again.
               CP4 Linux boots ──► cp4-mqtt ──MQTT──► Home Assistant (discovery)
                      │
                      └──────────► cp4-video :8080 ◄── go2rtc (only while watched)
-                                                         ▲
-                     UDP 50161 wake ─────────────────────┘ ha/cp4_stream.sh
+                                       ▲                 ▲
+                     UDP 50161 wake ───┼─────────────────┘ ha/cp4_stream.sh
+                     POST /talk ───────┘ ha/cp4_talk.sh (go2rtc backchannel, no wake)
 ```
 
 The CP4 powers Linux off whenever it sleeps, so everything happens per wake:
@@ -72,6 +80,7 @@ budget is used. Never wake the camera from a timer or a polling automation.
 
 - Use it only on a trusted LAN, ideally an isolated IoT VLAN. The stream key
   travels in the URL over plain HTTP, and the MQTT login over plain TCP.
+  Whoever has the key can watch the camera and talk through its speaker.
 - Never expose port 8080, the optional SSH port 2222 or the wake port to the
   internet.
 - A built image contains your MQTT password, stream key and SSH host key.
@@ -83,11 +92,11 @@ budget is used. Never wake the camera from a timer or a polling automation.
 | Path | What |
 |---|---|
 | `src/cp4-mqtt/` | MQTT reporter (C, static, no dependencies) |
-| `src/cp4-video/` | HTTP MPEG-TS server, PS→TS remux, sub-stream decryption with the device's own key; `*_selftest.c` are offline checks on recorded PS files |
+| `src/cp4-video/` | HTTP MPEG-TS server, PS→TS remux, sub-stream decryption with the device's own key, talk to the outdoor speaker; `*_selftest.c` are offline checks on recorded PS files |
 | `firmware/` | Blocks inserted into app0 `initrun.sh`, `inetd.conf` for optional SSH |
 | `tools/build.sh` | Builds the binaries and the flashable `.dav` image |
 | `tools/cp4_sub_codec.sh` | Optional, runs on the camera: switch the 720p sub stream between H.265 and H.264 |
-| `ha/` | go2rtc example and the on-demand stream script for Home Assistant |
+| `ha/` | go2rtc example, the on-demand stream script and the two-way audio script for Home Assistant |
 | `docs/` | [Build and flash](docs/BUILD.md), [Home Assistant](docs/HOME-ASSISTANT.md) |
 
 ## Credits: built on cp4re

@@ -15,10 +15,13 @@
  *  - Publishes Home Assistant MQTT discovery (retained), events and retained
  *    state; stays connected so HA sees "awake" until the broker's last will
  *    fires after power-down.
+ *  - Talk (cp4-video POST /<key>/talk): reports whether a session is active
+ *    and passes the "Talk volume" number from HA to cp4-video. HA publishes
+ *    that command retained, so every boot gets the last value.
  *
  * Usage: cp4-mqtt HOST PORT USER PASSFILE SERIAL
  * Minimal MQTT 3.1.1 client (CONNECT with will/user/pass, PUBLISH QoS0/1,
- * PINGREQ). No TLS. Static build, no dependencies.
+ * SUBSCRIBE QoS0, PINGREQ). No TLS. Static build, no dependencies.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -64,7 +67,11 @@
                                  cleared: Linux powers off); going to sleep turns the screen on */
 #define STATE_EVERY_MS 2000
 
-#define FW_VERSION "local-13"
+#define FW_VERSION "local-14"
+/* Shared with cp4-video (tmpfs). */
+#define TALK_STATE "/tmp/cp4-talk.state"      /* 1 talking, 0 not */
+#define TALK_VOLUME "/tmp/cp4-talk-volume"    /* 0..100 */
+#define TALK_VOLUME_DEFAULT 100
 /* Doorbell presses already sent this boot (tmpfs): a restart neither repeats
  * nor loses presses, and presses before telemetry started are not lost. */
 #define BELL_MARK "/tmp/cp4-mqtt.bell-sent"
@@ -182,6 +189,9 @@ static int mqtt_connect(const char *user, const char *pass) {
     return 0;
 }
 
+/* Incoming PUBLISH (any packet loop may receive one). */
+static void on_publish(uint8_t type, uint8_t *b, size_t n);
+
 /* qos 0 or 1; retained flag. A QoS1 message is sent once and we wait up to
  * PUBACK_MS for its PUBACK. It is never resent on the same connection: TCP
  * already retransmits, and the broker forwards every QoS1 copy it receives
@@ -204,6 +214,7 @@ static int publish(const char *topic, const char *payload, int qos, int retain) 
         int t = read_packet(b, sizeof b, &n, (int)(deadline - now));
         if (t < 0) return -1;                     /* timeout or connection error */
         if ((t & 0xf0) == 0x40 && n == 2 && ((b[0] << 8) | b[1]) == id) return 0;
+        if ((t & 0xf0) == 0x30) on_publish((uint8_t)t, b, n);
     }
 }
 
@@ -360,6 +371,17 @@ static int discovery(void) {
         "\"options\":[\"not_charging\",\"charging\",\"charged\",\"unknown\"],\"entity_category\":\"diagnostic\","
         "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ value_json.status }}\"", base);
     rc |= disc("sensor", "charge_state", f);
+
+    snprintf(f, sizeof f, "\"name\":\"Talking\",\"icon\":\"mdi:account-voice\",\"state_topic\":\"%s/talking\","
+        "\"availability_topic\":\"%s/status\",\"payload_available\":\"online\",\"payload_not_available\":\"offline\"",
+        base, base);
+    rc |= disc("binary_sensor", "talking", f);
+
+    /* retain: the command is kept by the broker and read again after each boot. */
+    snprintf(f, sizeof f, "\"name\":\"Talk volume\",\"icon\":\"mdi:volume-high\",\"entity_category\":\"config\","
+        "\"min\":0,\"max\":100,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"%%\",\"retain\":true,"
+        "\"command_topic\":\"%s/talk_volume/set\",\"state_topic\":\"%s/talk_volume\"", base, base);
+    rc |= disc("number", "talk_volume", f);
     return rc;
 }
 
@@ -405,6 +427,24 @@ static void write_int_file(const char *path, long v) {
     close(f);
 }
 
+/* ---------- talk ---------- */
+static int talk_volume = -1;                       /* -1: no command seen yet */
+static int talk_volume_published = -1;
+
+static void on_publish(uint8_t type, uint8_t *b, size_t n) {
+    char want[160]; snprintf(want, sizeof want, "%s/talk_volume/set", base);
+    if (n < 2) return;
+    size_t tl = ((size_t)b[0] << 8) | b[1], pos = 2 + tl + (((type >> 1) & 3) ? 2 : 0);
+    if (pos > n || tl != strlen(want) || memcmp(b + 2, want, tl)) return;
+    char v[16]; size_t vl = n - pos; if (vl >= sizeof v) return;
+    memcpy(v, b + pos, vl); v[vl] = 0;
+    char *end; double d = strtod(v, &end);          /* HA may send "70" or "70.0" */
+    while (*end == ' ' || *end == '\r' || *end == '\n') end++;
+    if (end == v || *end || !(d >= 0 && d <= 100)) return;   /* also rejects nan */
+    talk_volume = (int)(d + 0.5);
+    write_int_file(TALK_VOLUME, talk_volume);
+}
+
 /* ---------- network wake budget ----------
  * The Wi-Fi module ignores network wakes after 99 per day (and all day if the
  * previous day had more than 199). The module's counter cannot be read, so we
@@ -437,6 +477,7 @@ static int read_wake_count(const char *topic, long *day, long *count, long *prev
                 if (k1 && k2 && k3) { *day = strtol(k1 + 6, NULL, 10); *count = strtol(k2 + 8, NULL, 10); *prev = strtol(k3 + 7, NULL, 10); got = 0; }
                 break;
             }
+            on_publish((uint8_t)t, b, n);
         }
     }
     sub_unsub(0xA2, topic, new_id());              /* UNSUBSCRIBE before we publish to it */
@@ -518,6 +559,13 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "{\"source\":%d,\"reason\":\"%s\",\"time\":%ld}", src, reason_name(src), (long)time(NULL));
     pub_sub("wake", p, 1, 1);
     if (src == SRC_LAN) count_network_wake();
+    pub_sub("talking", read_int_file(TALK_STATE, 0) == 1 ? "ON" : "OFF", 1, 1);
+    int last_talking = read_int_file(TALK_STATE, 0) == 1;
+    {   /* the retained volume command arrives right after SUBACK */
+        char t[160]; snprintf(t, sizeof t, "%s/talk_volume/set", base);
+        if (sub_unsub(0x82, t, new_id())) logf_("talk volume subscribe failed");
+    }
+    uint64_t volume_default_at = now_ms() + 3000;
     logf_("published; watching");
 
     int mem = -1;                       /* -1 not yet, -2 disabled */
@@ -541,7 +589,16 @@ int main(int argc, char **argv) {
     for (;;) {
         int r = read_packet(b, sizeof b, &n, TICK_MS);
         if (r == -2) break;                      /* broker closed the session */
+        if (r >= 0 && (r & 0xf0) == 0x30) on_publish((uint8_t)r, b, n);
         uint64_t now = now_ms();
+
+        if (talk_volume < 0 && now >= volume_default_at) talk_volume = TALK_VOLUME_DEFAULT;
+        if (talk_volume >= 0 && talk_volume != talk_volume_published) {
+            char v[8]; snprintf(v, sizeof v, "%d", talk_volume);
+            if (!pub_sub("talk_volume", v, 1, 1)) talk_volume_published = talk_volume;
+        }
+        int talking = read_int_file(TALK_STATE, 0) == 1;
+        if (talking != last_talking && !pub_sub("talking", talking ? "ON" : "OFF", 1, 1)) last_talking = talking;
 
         if (mem == -1 && now >= next_mem_try) {  /* ezapp may still be starting */
             int m = open_ezapp_mem();

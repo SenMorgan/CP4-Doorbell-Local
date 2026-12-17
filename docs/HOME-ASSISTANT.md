@@ -22,6 +22,8 @@ is `online` while the camera is awake, set to `offline` by the last will.
 | Night mode | binary_sensor | IR-cut filter state |
 | Screen | binary_sensor | Indoor touchscreen on/off |
 | Wi-Fi signal | sensor, % | |
+| Talking | binary_sensor | On while audio from Home Assistant plays on the outdoor speaker |
+| Talk volume | number, 0–100 % (config) | Speaker level for talking: 0 mute, 50 unchanged, 100 = ×4 (default). Retained, so it survives sleep |
 
 Enum values are lowercase keys: MQTT entities have no state translations,
 so Home Assistant shows the raw key with a capital first letter.
@@ -48,6 +50,52 @@ the 720p sub stream to H.264 with `tools/cp4_sub_codec.sh`:
 1. run `sh cp4_sub_codec.sh check`, then `sh cp4_sub_codec.sh 1` on the camera;
 2. let the camera sleep normally once, which saves the setting;
 3. `sh cp4_sub_codec.sh 10` reverts it.
+
+## Two-way audio
+
+The camera plays audio sent to `POST http://<camera>:8080/<key>/talk` on the
+outdoor speaker. go2rtc does this through its backchannel:
+
+1. Copy `ha/cp4_talk.sh` to `/config/scripts/` and make it executable. It reads
+   the same `cp4_host` and `cp4_video_key` from `secrets.yaml`.
+2. Add it as a second source of the stream, as in `ha/go2rtc.example.yaml`:
+   ```yaml
+   cp4:
+     - exec:/config/scripts/cp4_stream.sh
+     - exec:/config/scripts/cp4_talk.sh#backchannel=1
+   ```
+3. Open the stream in a player with a microphone button (for example the
+   WebRTC Camera card over WebRTC) and talk.
+
+Behaviour and limits:
+
+- Talking works only while the video of that stream is open: the talk script
+  never wakes the camera, so it costs no network wakes.
+- **Half duplex.** There is no echo cancellation on this path. While audio is
+  playing, the audio track of `live.ts` and `sub.ts` is silent, so you do not
+  hear yourself back. Video continues.
+- One talker at a time: a new session replaces the current one.
+- A session ends 3 s after the last audio; the next audio starts a new one.
+- Latency is about 0.2–0.3 s (a 200 ms jitter buffer plus the network).
+- **No doorbell melody while talking.** A press during a session still reaches
+  Home Assistant as a `Doorbell` event, but the indoor melody does not play.
+- The speaker is a small one: speech is clear, bass is weak. The
+  `Talk volume` entity sets the level; 100 (the default) suits speech.
+
+Without go2rtc, any HTTP client can send audio. The body is raw audio, sent in
+real time; `codec` is `pcma` (A-law 8 kHz, default), `pcmu` (µ-law 8 kHz) or
+`s16le16k` (16-bit little-endian, 16 kHz mono); `volume=0..100` overrides the
+entity for that request:
+
+```sh
+ffmpeg -re -i speech.wav -ar 8000 -ac 1 -f alaw - |
+  curl -sS -X POST -H "Expect:" -T - "http://$CP4_HOST:8080/$KEY/talk?codec=pcma"
+```
+
+The camera answers `200` when the session ends (`ok`, or `idle` after 3 s
+without audio), `400` for a bad parameter, `409` to a session that another one
+replaced, `503` if talking is unavailable (for example while the stock
+firmware itself is talking). The camera must already be awake.
 
 ## Network wake budget
 

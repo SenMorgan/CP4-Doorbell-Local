@@ -3,6 +3,14 @@
 # cp4_stream.sh wakes the camera and passes its MPEG-TS through; go2rtc runs it
 # only while somebody watches. Do not enable preload or recording on these
 # streams: any permanent consumer keeps the battery camera awake.
+# cp4_talk.sh is the two-way audio backchannel: go2rtc feeds it the microphone
+# of a player that supports talking (e.g. the WebRTC Camera card with a
+# microphone button), and it plays that audio on the outdoor speaker. It never
+# wakes the camera: it works while the video of the same stream is open.
 streams:
-  cp4: exec:/config/scripts/cp4_stream.sh
-  cp4_sd: exec:/config/scripts/cp4_stream.sh sub
+  cp4:
+    - exec:/config/scripts/cp4_stream.sh
+    - exec:/config/scripts/cp4_talk.sh#backchannel=1
+  cp4_sd:
+    - exec:/config/scripts/cp4_stream.sh sub
+    - exec:/config/scripts/cp4_talk.sh#backchannel=1
