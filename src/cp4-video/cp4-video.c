@@ -59,8 +59,10 @@
  * TALK_WIDX, 50 slots of {int32 length, payload <= 1020 bytes}. The flag and
  * the speaker amplifier are switched by the guardian, without ezdsp's command
  * channel (that channel has no cross-process lock and is used by ezapp).
- * There is no echo cancellation on this path: while talking, live.ts and
- * sub.ts carry silent AAC instead of the microphone (half duplex). */
+ * There is no echo cancellation on this path, so half duplex by voice: while
+ * the talk audio is above the voice threshold (and TALK_VAD_HOLD_MS after),
+ * live.ts and sub.ts carry silent AAC instead of the microphone, and only then
+ * is the talk audio played; silence in the talk stream is not amplified. */
 #define EZDSP_TALK 0x1a928cu       /* int32 talk flag read by the audio-out thread */
 #define EZDSP_TALK_ENC 0x1ca6d8u   /* int32 set together with it by the stock talk start */
 #define AMP_PIN 40                 /* outdoor speaker amplifier, active high */
@@ -81,7 +83,11 @@
 #define TALK_IDLE_MS 3000
 #define TALK_STATE "/tmp/cp4-talk.state"     /* 1/0, read by cp4-mqtt */
 #define TALK_VOLUME "/tmp/cp4-talk-volume"   /* 0..100, written by cp4-mqtt */
-#define TALK_VOLUME_DEFAULT 100              /* 0 mute, 50 unchanged, 100 = x4 (+12 dB, limited) */
+#define TALK_VOLUME_DEFAULT 60               /* 0 mute, 50 unchanged, 100 = x4 (+12 dB, limited) */
+#define TALK_VAD "/tmp/cp4-talk-vad"         /* voice threshold, dBFS, written by cp4-mqtt */
+#define TALK_VAD_DEFAULT (-42)
+#define TALK_VAD_HOLD_MS 400                 /* voice keeps counting this long after the level drops */
+#define TALK_LIMIT 29000                     /* limiter ceiling */
 static volatile sig_atomic_t stopping;
 static void stop(int sig) { (void)sig; stopping = 1; }
 static uint64_t now_ms(void) {
@@ -230,6 +236,8 @@ static void disconnect(Client *c) {
     memset(c,0,sizeof *c);c->fd=-1;
 }
 static int talk_on;                /* the DSP is in talk mode (session or draining) */
+static uint64_t talk_voice_until;  /* the speaker may carry voice until then: mute the microphone */
+static int talk_muting(void) { return talk_on && now_ms()<talk_voice_until; }
 static int enqueue(Client *c,const void *data,size_t n) {
     if(c->sent) {memmove(c->queue,c->queue+c->sent,c->len-c->sent);c->len-=c->sent;c->sent=0;}
     if(n>QUEUE-c->len) return -1;
@@ -389,7 +397,7 @@ static int ts_unit(Client *c,uint8_t *u,size_t n) {
     if((sid!=0xe0&&sid!=0xc0)||n<9) return 0;
     size_t hl=9+(size_t)u[8]; if(hl>n) return 0;
     int has_pts=(u[7]&0x80)!=0;
-    if(sid==0xc0) return talk_on?ts_audio_silent(c,u,n,hl):ts_write(c,PID_AUD,1,&t->cc_a,u,n,0,0);
+    if(sid==0xc0) return talk_muting()?ts_audio_silent(c,u,n,hl):ts_write(c,PID_AUD,1,&t->cc_a,u,n,0,0);
     if(t->sub) {
         if(has_pts) {
             int rc=au_flush(c); if(rc) return rc;
@@ -603,7 +611,7 @@ static int talk_request(const char *req,Talk *t) {
 static int16_t tfifo[TALK_FIFO]; static size_t thead, tn;
 static int talk_owner=-1, talk_draining, talk_playing, talk_ahead, talk_tail, talk_vol=TALK_VOLUME_DEFAULT, talk_vol_fixed;
 static uint64_t talk_due, talk_rx, talk_vol_read, talk_last_frame;
-static unsigned talk_frames, talk_underruns, talk_dropped, talk_gap_max, talk_gaps[3];
+static unsigned talk_voiced; static unsigned talk_frames, talk_underruns, talk_dropped, talk_gap_max, talk_gaps[3];
 static uint8_t *talkctl;
 static int16_t alaw(uint8_t a) {
     a^=0x55; int t=(a&15)<<4, s=(a&0x70)>>4;
@@ -671,21 +679,52 @@ static int32_t talk_gain(int vol) {
     int32_t g=256; for(int v=50;v<vol;v+=5) g=g*294/256;  /* +1.2 dB per 5 */
     return g;
 }
-/* Soft limiter: linear below 20000, then compressed towards full scale. */
-static int16_t talk_limit(int32_t s) {
-    int32_t a=s<0?-s:s;
-    if(a>20000) {a-=20000; a=20000+a*12767/(a+12767);}
-    return (int16_t)(s<0?-a:a);
+/* Voice threshold as a mean square over a frame of full-scale-relative samples. */
+static int talk_vad_db=TALK_VAD_DEFAULT; static uint64_t talk_vad_read; static double talk_vad_ms;
+static void talk_vad_set(int db) {     /* full scale squared x 10^(db/10), without libm */
+    talk_vad_db=db; talk_vad_ms=32768.0*32768.0;
+    for(int i=0;i>db;i--) talk_vad_ms*=0.7943282347;
 }
+static void talk_vad_file(uint64_t now) {
+    if(now-talk_vad_read<1000) return;
+    talk_vad_read=now;
+    char b[16]={0}; int f=open(TALK_VAD,O_RDONLY); if(f<0) return;
+    ssize_t n=read(f,b,sizeof b-1); close(f);
+    if(n>0) {int v=atoi(b); if(v>=-90&&v<=0&&v!=talk_vad_db) talk_vad_set(v);}
+}
+/* Peak limiter: instant attack, ~80 ms release; gain changes are smooth, so
+ * loud input is turned down instead of being clipped into distortion. */
+static float talk_lim=1.0f;
+static int16_t talk_limit(int32_t s) {
+    float a=(float)(s<0?-s:s);
+    if(a*talk_lim>TALK_LIMIT) talk_lim=TALK_LIMIT/a;
+    float y=(float)s*talk_lim;
+    talk_lim+=(1.0f-talk_lim)*(1.0f/1280);
+    if(y>32767) y=32767; if(y<-32768) y=-32768;
+    return (int16_t)y;
+}
+static int talk_gate_open;
 static void talk_frame(void) {
-    int16_t pcm[TALK_FRAME]; size_t k=tn<TALK_FRAME?tn:TALK_FRAME;
-    int32_t g=talk_gain(talk_vol);
+    int16_t pcm[TALK_FRAME]; int32_t in[TALK_FRAME]; size_t k=tn<TALK_FRAME?tn:TALK_FRAME;
+    int32_t g=talk_gain(talk_vol); double ms=0;
     for(size_t i=0;i<TALK_FRAME;i++) {
-        int32_t s=0;
-        if(i<k) {s=tfifo[thead]*g/256; thead=(thead+1)%TALK_FIFO;}
+        in[i]=0;
+        if(i<k) {in[i]=tfifo[thead]; thead=(thead+1)%TALK_FIFO;}
+        ms+=(double)in[i]*in[i];
+    }
+    tn-=k; uint64_t now=now_ms(); talk_last_frame=now;
+    /* Voice: open the output gate and mute the microphone; the microphone stays
+     * muted until this frame has left the DSP queue, plus the hold. */
+    int voice=ms/TALK_FRAME>talk_vad_ms;
+    if(voice) {talk_voice_until=now+TALK_LEAD*20+TALK_VAD_HOLD_MS; talk_voiced++;}
+    int open=voice||now+TALK_LEAD*20<talk_voice_until;
+    for(size_t i=0;i<TALK_FRAME;i++) {
+        int32_t s=in[i]*g/256;
+        if(open!=talk_gate_open) s=s*(int32_t)(open?i:TALK_FRAME-i)/TALK_FRAME;   /* 20 ms fade */
+        else if(!open) s=0;
         pcm[i]=talk_limit(s);
     }
-    tn-=k; talk_last_frame=now_ms();
+    talk_gate_open=open;
     volatile uint32_t *wi=(volatile uint32_t *)(talkctl+TALK_WIDX);
     uint32_t s=*wi; if(s>=TALK_SLOTS) s=0;
     uint8_t *slot=talkctl+TALK_SLOT0+s*TALK_SLOT_SIZE; uint32_t len=sizeof pcm;
@@ -695,7 +734,7 @@ static void talk_frame(void) {
 }
 static void talk_tick(uint64_t now) {
     if(!talk_on) return;
-    talk_volume_file(now);
+    talk_volume_file(now); talk_vad_file(now);
     if(now>talk_due+200) {talk_due=now; talk_ahead=0;}   /* scheduling gap: the DSP ran dry */
     while(now>=talk_due) {
         talk_due+=20;
@@ -725,7 +764,7 @@ static int talk_start(int command,int reply) {
     }
     __atomic_thread_fence(__ATOMIC_RELEASE);
     talk_on=1; talk_draining=0; talk_playing=0; talk_ahead=0; talk_tail=0; thead=tn=0; talk_vol_read=0;
-    talk_frames=talk_underruns=talk_dropped=talk_gap_max=0; memset(talk_gaps,0,sizeof talk_gaps);
+    talk_frames=talk_underruns=talk_dropped=talk_gap_max=talk_voiced=0; talk_lim=1.0f; talk_gate_open=0; talk_voice_until=0; talk_vad_read=0; talk_vad_set(talk_vad_db); memset(talk_gaps,0,sizeof talk_gaps);
     talk_state(1); fprintf(stderr,"talk on\n");
     return 0;
 }
@@ -734,9 +773,9 @@ static void talk_stop(int command,int reply) {
     if(!hold_command(command,reply,'t')) fprintf(stderr,"talk off failed\n");
     shmdt(talkctl); talkctl=NULL; talk_on=0; talk_owner=-1; tn=0;
     talk_state(0);
-    fprintf(stderr,"talk off: %u frames, %u underruns, %u samples dropped, volume %d; "
-            "input gaps max %u ms, >60 ms %u, >120 ms %u, >200 ms %u\n",talk_frames,talk_underruns,talk_dropped,
-            talk_vol,talk_gap_max,talk_gaps[0],talk_gaps[1],talk_gaps[2]);
+    fprintf(stderr,"talk off: %u frames (%u voice at %d dBFS), %u underruns, %u samples dropped, volume %d; "
+            "input gaps max %u ms, >60 ms %u, >120 ms %u, >200 ms %u\n",talk_frames,talk_voiced,talk_vad_db,
+            talk_underruns,talk_dropped,talk_vol,talk_gap_max,talk_gaps[0],talk_gaps[1],talk_gaps[2]);
 }
 /* End of a talk request: answer 200 and close once it is sent. */
 static void talk_finish(Client *c,const char *why) {

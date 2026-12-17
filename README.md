@@ -7,12 +7,12 @@ small services to the unmodified vendor firmware:
 - **cp4-mqtt**: reports the doorbell to Home Assistant over MQTT with
   auto-discovery: doorbell and Home button events, motion, wake reason,
   battery, temperature, charging, Wi-Fi signal, night mode, screen state and
-  a daily network-wake counter; talk state and talk volume.
+  a daily network-wake counter; talk state, volume and voice threshold.
 - **cp4-video**: serves the camera's live streams over HTTP as MPEG-TS
   (main 1728×1080 HEVC + AAC, sub 1280×720), protected by an access key.
   go2rtc consumes them natively: no transcoding. It also plays audio from
   Home Assistant on the outdoor speaker (two-way audio through the go2rtc
-  backchannel, half duplex).
+  backchannel, half duplex by voice level).
 
 The vendor apps (`ezapp`, `ezdsp`) stay byte-for-byte unchanged. Both
 services only **read** their memory, with two exceptions in `cp4-video`:

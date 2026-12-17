@@ -5,12 +5,18 @@
 # streams: any permanent consumer keeps the battery camera awake.
 # cp4_talk.sh is the two-way audio backchannel: go2rtc feeds it the microphone
 # of a player that supports talking (e.g. the WebRTC Camera card with a
-# microphone button), and it plays that audio on the outdoor speaker. It never
+# microphone), and the camera plays that audio on the outdoor speaker. It never
 # wakes the camera: it works while the video of the same stream is open.
+# Its argument names the format go2rtc sends: s16le16k is go2rtc's default
+# (PCML/16000 in go2rtc 1.10); with #audio=alaw/8000 leave it out (pcma).
+# ffmpeg:<stream>#audio=opus gives WebRTC viewers the camera's sound
+# (AAC cannot be sent over WebRTC).
 streams:
   cp4:
     - exec:/config/scripts/cp4_stream.sh
-    - exec:/config/scripts/cp4_talk.sh#backchannel=1
+    - exec:/config/scripts/cp4_talk.sh s16le16k#backchannel=1
+    - ffmpeg:cp4#audio=opus
   cp4_sd:
     - exec:/config/scripts/cp4_stream.sh sub
-    - exec:/config/scripts/cp4_talk.sh#backchannel=1
+    - exec:/config/scripts/cp4_talk.sh s16le16k#backchannel=1
+    - ffmpeg:cp4_sd#audio=opus

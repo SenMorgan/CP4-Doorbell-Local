@@ -67,11 +67,13 @@
                                  cleared: Linux powers off); going to sleep turns the screen on */
 #define STATE_EVERY_MS 2000
 
-#define FW_VERSION "local-14"
+#define FW_VERSION "local-15"
 /* Shared with cp4-video (tmpfs). */
 #define TALK_STATE "/tmp/cp4-talk.state"      /* 1 talking, 0 not */
 #define TALK_VOLUME "/tmp/cp4-talk-volume"    /* 0..100 */
-#define TALK_VOLUME_DEFAULT 100
+#define TALK_VOLUME_DEFAULT 60
+#define TALK_VAD "/tmp/cp4-talk-vad"          /* voice threshold, dBFS */
+#define TALK_VAD_DEFAULT (-42)
 /* Doorbell presses already sent this boot (tmpfs): a restart neither repeats
  * nor loses presses, and presses before telemetry started are not lost. */
 #define BELL_MARK "/tmp/cp4-mqtt.bell-sent"
@@ -382,6 +384,12 @@ static int discovery(void) {
         "\"min\":0,\"max\":100,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"%%\",\"retain\":true,"
         "\"command_topic\":\"%s/talk_volume/set\",\"state_topic\":\"%s/talk_volume\"", base, base);
     rc |= disc("number", "talk_volume", f);
+
+    /* Half duplex by voice: talk audio above this level mutes the camera microphone. */
+    snprintf(f, sizeof f, "\"name\":\"Talk voice threshold\",\"icon\":\"mdi:account-voice\",\"entity_category\":\"config\","
+        "\"min\":-70,\"max\":-20,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"dBFS\",\"retain\":true,"
+        "\"command_topic\":\"%s/talk_vad/set\",\"state_topic\":\"%s/talk_vad\"", base, base);
+    rc |= disc("number", "talk_vad", f);
     return rc;
 }
 
@@ -430,19 +438,32 @@ static void write_int_file(const char *path, long v) {
 /* ---------- talk ---------- */
 static int talk_volume = -1;                       /* -1: no command seen yet */
 static int talk_volume_published = -1;
+static int talk_vad = 1, talk_vad_published = 1;    /* 1: none yet (valid values are <= -20) */
 
-static void on_publish(uint8_t type, uint8_t *b, size_t n) {
-    char want[160]; snprintf(want, sizeof want, "%s/talk_volume/set", base);
-    if (n < 2) return;
+/* A retained number command: "<base>/<name>/set" -> value in [lo, hi]. */
+static int number_command(uint8_t type, uint8_t *b, size_t n, const char *name, int lo, int hi, int *out) {
+    char want[160]; snprintf(want, sizeof want, "%s/%s/set", base, name);
+    if (n < 2) return 0;
     size_t tl = ((size_t)b[0] << 8) | b[1], pos = 2 + tl + (((type >> 1) & 3) ? 2 : 0);
-    if (pos > n || tl != strlen(want) || memcmp(b + 2, want, tl)) return;
-    char v[16]; size_t vl = n - pos; if (vl >= sizeof v) return;
+    if (pos > n || tl != strlen(want) || memcmp(b + 2, want, tl)) return 0;
+    char v[16]; size_t vl = n - pos; if (vl >= sizeof v) return 1;
     memcpy(v, b + pos, vl); v[vl] = 0;
     char *end; double d = strtod(v, &end);          /* HA may send "70" or "70.0" */
     while (*end == ' ' || *end == '\r' || *end == '\n') end++;
-    if (end == v || *end || !(d >= 0 && d <= 100)) return;   /* also rejects nan */
-    talk_volume = (int)(d + 0.5);
-    write_int_file(TALK_VOLUME, talk_volume);
+    if (end == v || *end || !(d >= lo && d <= hi)) return 1;   /* also rejects nan */
+    *out = (int)(d < 0 ? d - 0.5 : d + 0.5);
+    return 1;
+}
+
+static void on_publish(uint8_t type, uint8_t *b, size_t n) {
+    int v = -1;
+    if (number_command(type, b, n, "talk_volume", 0, 100, &v) && v >= 0) {
+        talk_volume = v; write_int_file(TALK_VOLUME, v);
+    }
+    v = 1;
+    if (number_command(type, b, n, "talk_vad", -70, -20, &v) && v <= -20) {
+        talk_vad = v; write_int_file(TALK_VAD, v);
+    }
 }
 
 /* ---------- network wake budget ----------
@@ -564,6 +585,8 @@ int main(int argc, char **argv) {
     {   /* the retained volume command arrives right after SUBACK */
         char t[160]; snprintf(t, sizeof t, "%s/talk_volume/set", base);
         if (sub_unsub(0x82, t, new_id())) logf_("talk volume subscribe failed");
+        snprintf(t, sizeof t, "%s/talk_vad/set", base);
+        if (sub_unsub(0x82, t, new_id())) logf_("talk threshold subscribe failed");
     }
     uint64_t volume_default_at = now_ms() + 3000;
     logf_("published; watching");
@@ -596,6 +619,11 @@ int main(int argc, char **argv) {
         if (talk_volume >= 0 && talk_volume != talk_volume_published) {
             char v[8]; snprintf(v, sizeof v, "%d", talk_volume);
             if (!pub_sub("talk_volume", v, 1, 1)) talk_volume_published = talk_volume;
+        }
+        if (talk_vad > 0 && now >= volume_default_at) talk_vad = TALK_VAD_DEFAULT;
+        if (talk_vad <= 0 && talk_vad != talk_vad_published) {
+            char v[8]; snprintf(v, sizeof v, "%d", talk_vad);
+            if (!pub_sub("talk_vad", v, 1, 1)) talk_vad_published = talk_vad;
         }
         int talking = read_int_file(TALK_STATE, 0) == 1;
         if (talking != last_talking && !pub_sub("talking", talking ? "ON" : "OFF", 1, 1)) last_talking = talking;

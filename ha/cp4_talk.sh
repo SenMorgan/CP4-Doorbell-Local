@@ -6,17 +6,24 @@
 # Usage (go2rtc.yaml, next to the video source of the same stream):
 #   cp4:
 #     - exec:/config/scripts/cp4_stream.sh
-#     - exec:/config/scripts/cp4_talk.sh#backchannel=1
-# Optional argument: input format, matching go2rtc's #audio= of that source:
-#   pcma (default, go2rtc's default A-law 8 kHz), pcmu (mu-law 8 kHz),
-#   s16le16k (signed 16-bit little-endian, 16 kHz mono).
+#     - exec:/config/scripts/cp4_talk.sh s16le16k#backchannel=1
+#     - ffmpeg:cp4#audio=opus
+# The argument is the audio format go2rtc writes to stdin; it must match the
+# source's #audio= (go2rtc 1.10 without #audio= sends PCML/16000):
+#   s16le16k  signed 16-bit little-endian, 16 kHz mono (go2rtc's default; best quality)
+#   pcma      A-law 8 kHz (the default of this script; use with #audio=alaw/8000)
+#   pcmu      mu-law 8 kHz
+# The ffmpeg:cp4#audio=opus source gives WebRTC viewers the camera's sound
+# (its AAC cannot be sent over WebRTC).
 #
 # This script never wakes the camera: talking needs the video stream of the same
 # go2rtc stream to be open, which keeps the camera awake. It connects only when
 # audio arrives, drops audio while the camera is unreachable, and reconnects on
-# the next audio after the camera ended a session (3 s without audio, or another
-# talker took over). Camera address and key come from /config/secrets.yaml, like
-# cp4_stream.sh:
+# the next audio after the camera ended a session (3 s without data, or another
+# talker took over). A browser sends audio (also silence) all the time the
+# microphone is open, so a session lasts as long as that; the camera decides by
+# the level when to play it and when to mute its own microphone.
+# Camera address and key come from /config/secrets.yaml, like cp4_stream.sh:
 #   cp4_host: 192.0.2.10
 #   cp4_video_key: "<the same hex key as video.key in the firmware image>"
 # The program is passed with -c: stdin must stay free for the audio.
