@@ -1,0 +1,8 @@
+# go2rtc streams for the local CP4 (go2rtc instance that allows exec: sources,
+# e.g. the one shipped with the WebRTC Camera custom integration).
+# cp4_stream.sh wakes the camera and passes its MPEG-TS through; go2rtc runs it
+# only while somebody watches. Do not enable preload or recording on these
+# streams: any permanent consumer keeps the battery camera awake.
+streams:
+  cp4: exec:/config/scripts/cp4_stream.sh
+  cp4_sd: exec:/config/scripts/cp4_stream.sh sub

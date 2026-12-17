@@ -1,0 +1,123 @@
+# EZVIZ-CP4-Local
+
+Run an **EZVIZ CP4** battery video doorbell (peephole camera) fully locally with
+**Home Assistant**: no EZVIZ cloud, no app account. A custom app0 image adds two
+small services to the unmodified vendor firmware:
+
+- **cp4-mqtt**: reports the doorbell to Home Assistant over MQTT with
+  auto-discovery: doorbell and Home button events, motion, wake reason,
+  battery, temperature, charging, Wi-Fi signal, night mode, screen state and
+  a daily network-wake counter.
+- **cp4-video**: serves the camera's live streams over HTTP as MPEG-TS
+  (main 1728×1080 HEVC + AAC, sub 1280×720), protected by an access key.
+  go2rtc consumes them natively: no transcoding.
+
+The vendor apps (`ezapp`, `ezdsp`) stay byte-for-byte unchanged. Both
+services only **read** their memory, with one exception: while a stream is
+being watched, and for about 10 s after it starts, `cp4-video` holds a
+single word in `ezapp` that keeps the camera from going to sleep, then sets
+it back to its normal value. The optional
+`tools/cp4_sub_codec.sh` is the one tool that writes a setting. The services
+start after the vendor apps,
+in the background. If they fail, the camera still works as before.
+
+> **Not affiliated with EZVIZ or Hikvision.** "EZVIZ" and "CP4" are used only
+> to name the device this project is for. Flashing custom firmware is at your
+> own risk and may void your warranty. Only do this to a device you own.
+
+## Status
+
+Used daily on one doorbell. Tested **only** with this firmware:
+
+| | |
+|---|---|
+| Model | CS-CP4-R100-6E2WPFBS |
+| Firmware | V5.3.3 build 251118 |
+| `ezapp` MD5 | `8a4f3c1bf4f850318a17fae01305c20b` |
+| `ezdsp` MD5 | `6a4e282615eca3fe7f8cd06170e10562` |
+
+Memory addresses depend on the build. Both services check these MD5s before
+touching vendor memory: on any other build `cp4-mqtt` reports only the wake
+reason, and `cp4-video` refuses to start (it checks `ezdsp` when the sub
+stream is requested). Porting to another build means
+finding the addresses again.
+
+## How it works
+
+```
+ doorbell / Home button / motion / network wake
+                     │
+              CP4 Linux boots ──► cp4-mqtt ──MQTT──► Home Assistant (discovery)
+                     │
+                     └──────────► cp4-video :8080 ◄── go2rtc (only while watched)
+                                                         ▲
+                     UDP 50161 wake ─────────────────────┘ ha/cp4_stream.sh
+```
+
+The CP4 powers Linux off whenever it sleeps, so everything happens per wake:
+- after each wake, cp4-mqtt reports the wake reason;
+- events and state are published while the camera is awake;
+- the broker's last will marks the device asleep about 15 s after power-down.
+
+To watch the stream, `ha/cp4_stream.sh` wakes the camera with the stock LAN
+wake packet. The camera falls asleep again a few seconds after the last viewer
+leaves.
+
+**Network wakes are limited.** The Wi-Fi module's firmware silently ignores
+LAN wake packets after about 99 network wakes per day. Physical buttons and
+motion keep working. The `Network wakes today` sensor shows how much of the
+budget is used. Never wake the camera from a timer or a polling automation.
+
+## Security
+
+- Use it only on a trusted LAN, ideally an isolated IoT VLAN. The stream key
+  travels in the URL over plain HTTP, and the MQTT login over plain TCP.
+- Never expose port 8080, the optional SSH port 2222 or the wake port to the
+  internet.
+- A built image contains your MQTT password, stream key and SSH host key.
+  Never share or publish `custom.dav`. Delete `ezviz.dav` from the SD card
+  after flashing.
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `src/cp4-mqtt/` | MQTT reporter (C, static, no dependencies) |
+| `src/cp4-video/` | HTTP MPEG-TS server, PS→TS remux, sub-stream decryption with the device's own key; `*_selftest.c` are offline checks on recorded PS files |
+| `firmware/` | Blocks inserted into app0 `initrun.sh`, `inetd.conf` for optional SSH |
+| `tools/build.sh` | Builds the binaries and the flashable `.dav` image |
+| `tools/cp4_sub_codec.sh` | Optional, runs on the camera: switch the 720p sub stream between H.265 and H.264 |
+| `ha/` | go2rtc example and the on-demand stream script for Home Assistant |
+| `docs/` | [Build and flash](docs/BUILD.md), [Home Assistant](docs/HOME-ASSISTANT.md) |
+
+## Credits: built on cp4re
+
+This project would not exist without
+[**cp4re**](https://github.com/ptaru/cp4re) by Tarun
+([@ptaru](https://github.com/ptaru)), MIT. It is the original independent
+research on the CP4 that this work started from:
+
+- the firmware container format and the tools to unpack, rebuild and verify
+  it (`dav.py`, `make_firmware.py`), plus the Local Upgrade procedure;
+- key-only TinySSH access from app0 (`firmware/initrun-ssh.sh` is its SSH
+  block);
+- the approach this project is based on: the stock apps keep live video in a
+  shared-memory ring of `ezdsp` and their state in `ezapp` RAM, and a small
+  static program can read both without patching the vendor binaries (its
+  [video server proof of concept](https://github.com/ptaru/cp4re/blob/main/docs/VIDEO-SERVER.md)).
+  `src/cp4-video/cp4-video.c` started from that proof of concept.
+  `cp4-mqtt` applies the same read-only idea to `ezapp`'s doorbell, battery
+  and status fields;
+- the LAN wake packet that `ha/cp4_stream.sh` sends (from cp4re
+  `tools/wake.py`).
+
+Read the cp4re
+[firmware guide](https://github.com/ptaru/cp4re/blob/main/docs/FIRMWARE.md)
+before flashing anything.
+
+This repository does **not** contain vendor firmware or binaries extracted
+from it. You need your own copy of the official firmware package.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Parts derived from cp4re keep its MIT notice, see [NOTICE](NOTICE).

@@ -1,0 +1,33 @@
+This project includes parts derived from cp4re
+(https://github.com/ptaru/cp4re) by Tarun (@ptaru):
+
+  - src/cp4-video/cp4-video.c started from cp4re tools/video_server/cp4-video.c
+  - firmware/initrun-ssh.sh is the app0 SSH block from cp4re docs/APP0-SSH.md
+    (examples/app0/initrun-additions.sh)
+  - firmware/inetd.conf is cp4re examples/app0/inetd.conf
+  - the wait for ezapp in firmware/initrun-services.sh.in follows cp4re
+    examples/app0/cp4-hook-video.sh
+
+cp4re is distributed under the following license:
+
+MIT License
+
+Copyright (c) 2026 EZVIZ CP4 Reverse Engineering contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

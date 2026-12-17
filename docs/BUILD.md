@@ -1,0 +1,75 @@
+# Build and flash
+
+Linux (or WSL) with `python3`, `squashfs-tools` and
+[Zig 0.17](https://ziglang.org/download/) (used as an ARM cross compiler).
+
+## 1. Inputs
+
+| Variable | What |
+|---|---|
+| `CP4_BASE` | Official firmware package for your camera (`.dav`). Never modified. Keep a copy on a spare SD card for recovery. |
+| `CP4RE` | Checkout of [cp4re](https://github.com/ptaru/cp4re) |
+| `ZIG` | Path to `zig`, if it is not on `PATH` |
+| `CP4_TINYSSHD` | Optional: static ARM `tinysshd` built as described in cp4re [APP0-SSH.md](https://github.com/ptaru/cp4re/blob/main/docs/APP0-SSH.md). Without it the image has no shell access. |
+| `CP4_PRIVATE` | Your device folder, default `~/cp4-local/keys` |
+| `OUT` | Work folder on a Linux filesystem, default `~/cp4-local/build/out` |
+
+## 2. Private files
+
+Everything specific to your camera lives in `CP4_PRIVATE`, **outside the
+repository**, and ends up only inside the image:
+
+```
+$CP4_PRIVATE/
+  device.env        serial, broker, version (from device.env.example)
+  mqtt.pass         MQTT password of the camera's broker login, one line
+  video.key         stream access key: hex digits, one line (16-64, use 32)
+  authorized_keys   (SSH only) your ed25519 public key
+  sshkeydir/        (SSH only) host key from tinysshd-makekey
+```
+
+```sh
+mkdir -p ~/cp4-local/keys && chmod 700 ~/cp4-local/keys
+cp device.env.example ~/cp4-local/keys/device.env      # then edit
+openssl rand -hex 16 > ~/cp4-local/keys/video.key
+```
+
+Home Assistant needs the same key as `cp4_video_key` in its `secrets.yaml`.
+Create a broker login for the camera, for example in the Mosquitto add-on
+`logins`. Its password goes into `mqtt.pass`.
+
+`device.env` is sourced as a shell script. `build.sh` accepts only plain
+values: letters, digits and `.` `_` `-`.
+
+## 3. Build
+
+```sh
+export CP4_BASE=~/cp4-local/cp4.dav CP4RE=~/cp4-local/cp4re
+export CP4_TINYSSHD=~/cp4-local/build/arm/tinysshd   # optional
+tools/build.sh
+```
+
+`build.sh` does the following:
+1. compiles `cp4-mqtt` and `cp4-video`;
+2. unpacks the official package with cp4re;
+3. removes the factory test tool `t1` to make room;
+4. adds the binaries and your private files;
+5. inserts the `firmware/` blocks into `initrun.sh`;
+6. packs `custom.dav` and verifies it with `dav.py verify --roundtrip`.
+
+Check the reported `partition_free`: app0 is only 6 MiB.
+
+`tools/build.sh bin` only compiles the two binaries.
+
+## 4. Flash
+
+Follow the cp4re firmware guide: copy the image to the SD card as
+`ezviz.dav` and install it from the camera's touchscreen (Local Upgrade).
+Delete `ezviz.dav` from the card afterwards.
+
+Rollback works the same way, with your previous image or the official
+package. Local Upgrade needs the vendor UI to boot. That is why this image
+never touches the vendor start path.
+
+After the first boot, Home Assistant should discover a device **CP4
+Doorbell** within a few seconds of any wake.

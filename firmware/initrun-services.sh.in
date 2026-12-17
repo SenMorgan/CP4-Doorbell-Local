@@ -1,0 +1,30 @@
+#!/cp4-local services beg -----------------------------
+# Local video server (TCP 8080, /<key>/live.ps|live.ts|sub.ts) and MQTT reporter for
+# Home Assistant. Started after ezapp, in the background: nothing here can
+# delay or break the vendor apps.
+(
+  trap '' HUP
+  i=0
+  while ! ps | awk '$NF=="/dav/ezapp" {f=1} END {exit !f}'; do
+    i=$((i+1)); [ $i -lt 60 ] || exit 0; sleep 1
+  done
+  # cp4-mqtt only reads ezapp memory and never holds sleep, so restart it
+  # forever. The pause keeps a refused login from retrying in a tight loop.
+  (
+    trap '' HUP
+    while :; do
+      /dav/cp4-mqtt @MQTT_HOST@ @MQTT_PORT@ @MQTT_USER@ /dav/cp4/mqtt.pass @SERIAL@
+      echo "cp4-mqtt exited ($?), restarting in 5 s"
+      sleep 5
+    done
+  ) </dev/null >/tmp/cp4-mqtt.log 2>&1 &
+  # cp4-video refuses to start until ezapp is ready; retry a few times.
+  # Bounded on purpose: each start holds sleep for 10 s, so an endless
+  # restart loop could keep the camera awake.
+  n=0
+  while [ $n -lt 10 ]; do
+    /dav/cp4-video 8080 0.0.0.0 /dav/cp4/video.key </dev/null >>/tmp/cp4-video.log 2>&1 && break
+    n=$((n+1)); sleep 1
+  done
+) &
+#!/cp4-local services end -----------------------------

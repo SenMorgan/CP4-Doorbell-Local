@@ -1,0 +1,72 @@
+# Firmware images and build output: vendor code, never published
+*.dav
+*.img
+*.squashfs
+build/
+out/
+unpacked/
+app-root*/
+
+# Device-specific and secret files belong in CP4_PRIVATE, outside the repo
+device.env
+*.pass
+*.key
+authorized_keys
+sshkeydir/
+secrets.yaml
+
+# Captures can contain the camera's video and network details
+*.pcap
+*.ps
+*.ts
+*.h264
+*.h265
+*.mp4
+*.mkv
+*.pcapng
+*.bin
+*.zip
+*.tar*
+*.gz
+*.7z
+*.rar
+*.264
+*.265
+*.hevc
+*.aac
+*.avi
+*.mov
+*.cap
+*.log
+*.dump
+*.dmp
+*.raw
+*.elf
+
+# Compiled binaries (build.sh writes to OUT, outside the repo)
+src/cp4-mqtt/cp4-mqtt
+src/cp4-video/cp4-video
+src/cp4-video/*_selftest
+tinysshd*
+
+# Local tooling
+.venv*/
+__pycache__/
+*.o
+*.bak*
+
+# More secret-looking names, in case private files are copied here by mistake
+.env
+*.env
+!device.env.example
+*.pem
+*.sk
+*.pk
+*.pub
+id_*
+known_hosts
+.claude/
+.vscode/
+*.dav*
+cp4/
+secrets*.yaml
