@@ -13,7 +13,7 @@ is `online` while the camera is awake, set to `offline` by the last will.
 | Motion | binary_sensor | PIR wake |
 | Awake | binary_sensor | Linux is up. Goes off ~15 s after the camera sleeps (last will) |
 | Wake reason | sensor (enum) | `home`, `doorbell`, `network`, `motion`, `other` |
-| Network wakes today | sensor | `total_increasing`, resets at local midnight; attributes from the JSON topic `wake_count` (`count`, `limit`, `remaining`, ...) |
+| Network wakes today | sensor | `total_increasing`, resets at midnight UTC; attributes from the JSON topic `wake_count` (`count`, `limit`, `remaining`, ...) |
 | Battery | sensor, % | |
 | Temperature | sensor, °C | As reported by the power MCU |
 | Charging, Charger connected | binary_sensor | |

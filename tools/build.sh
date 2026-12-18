@@ -63,7 +63,13 @@ if [ -f "$CP4_PRIVATE/nas.conf" ]; then
   export LC_ALL=C                                  # lengths below are in bytes
   [ "$(wc -c < "$N")" -le 1023 ] || die "nas.conf: longer than 1023 bytes"
   ! grep -q $'\r' "$N" || die "nas.conf: Windows line endings, convert with dos2unix"
+  D=$(sed -n 's/^\([^=]*\)=.*/\1/p' "$N" | sort | uniq -d | xargs)  # cp4-video takes the last one
+  [ -z "$D" ] || die "nas.conf: duplicate key: $D"
   grep -Eq '^host=([0-9]{1,3}\.){3}[0-9]{1,3}$' "$N" || die "nas.conf: host=<IPv4 address> required"
+  for O in $(sed -n 's/^host=//p' "$N" | tr . ' '); do
+    case $O in 0?*) die "nas.conf: host= octet with a leading zero";; esac
+    [ "$O" -le 255 ] || die "nas.conf: host= is not an IPv4 address"
+  done
   grep -Eq '^user=[^[:space:]]{1,63}$' "$N" || die "nas.conf: user= required, at most 63 bytes"
   grep -Eq '^pass=.{0,95}$' "$N" || die "nas.conf: pass= required, at most 95 bytes"
   ! grep -Eq '^dir=' "$N" || grep -Eq '^dir=/[^[:space:]]{0,126}$' "$N" ||

@@ -66,6 +66,7 @@ __pycache__/
 *.pub
 id_*
 known_hosts
+.askpass*
 .claude/
 .vscode/
 *.dav*
