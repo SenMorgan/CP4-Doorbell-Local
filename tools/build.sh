@@ -58,11 +58,21 @@ head -n1 "$CP4_PRIVATE/video.key" | grep -Eq '^[0-9A-Fa-f]{16,64}[[:space:]]*$' 
 # Optional event clip upload: checked here, cp4-video only reads it.
 NAS=0
 if [ -f "$CP4_PRIVATE/nas.conf" ]; then
-  grep -Eq '^host=([0-9]{1,3}\.){3}[0-9]{1,3}$' "$CP4_PRIVATE/nas.conf" || die "nas.conf: host=<IPv4 address> required"
-  grep -Eq '^user=[^[:space:]]+$' "$CP4_PRIVATE/nas.conf" || die "nas.conf: user= required"
-  grep -Eq '^pass=' "$CP4_PRIVATE/nas.conf" || die "nas.conf: pass= required"
-  ! grep -Eq '^dir=' "$CP4_PRIVATE/nas.conf" || grep -Eq '^dir=/[^[:space:]]*$' "$CP4_PRIVATE/nas.conf" ||
-    die "nas.conf: dir= must be an absolute path without spaces"
+  # cp4-video reads at most 1023 bytes and would cut longer values silently.
+  N="$CP4_PRIVATE/nas.conf"
+  export LC_ALL=C                                  # lengths below are in bytes
+  [ "$(wc -c < "$N")" -le 1023 ] || die "nas.conf: longer than 1023 bytes"
+  ! grep -q $'\r' "$N" || die "nas.conf: Windows line endings, convert with dos2unix"
+  grep -Eq '^host=([0-9]{1,3}\.){3}[0-9]{1,3}$' "$N" || die "nas.conf: host=<IPv4 address> required"
+  grep -Eq '^user=[^[:space:]]{1,63}$' "$N" || die "nas.conf: user= required, at most 63 bytes"
+  grep -Eq '^pass=.{0,95}$' "$N" || die "nas.conf: pass= required, at most 95 bytes"
+  ! grep -Eq '^dir=' "$N" || grep -Eq '^dir=/[^[:space:]]{0,126}$' "$N" ||
+    die "nas.conf: dir= must be an absolute path without spaces, at most 127 bytes"
+  ! grep -q '^port=$' "$N" || die "nas.conf: port= must be 1-65535"
+  for P in $(sed -n 's/^port=//p' "$N"); do
+    case $P in ''|*[!0-9]*|??????*) die "nas.conf: port= must be 1-65535";; esac
+    [ "$P" -ge 1 ] && [ "$P" -le 65535 ] || die "nas.conf: port= must be 1-65535"
+  done
   NAS=1
 fi
 [ -f "${CP4_BASE:-}" ] || die "set CP4_BASE to the official cp4.dav"

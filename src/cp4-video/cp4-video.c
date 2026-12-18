@@ -876,7 +876,8 @@ static int send_all(int s,const unsigned char *p,size_t n) {
 }
 /* Send bytes [so, eo) of fd as MPEG-TS to <dir>/<name>.ts within UP_CLIP_MS.
  * 0 sent; 1 nothing to send (no key frame, or the recording is unreadable);
- * -1 server unreachable or login refused; -2 failed after login. */
+ * -1 server unreachable or login refused; -2 transfer failed after login;
+ * -3 the server refused a command (4xx/5xx: no space, no permission). */
 static int up_clip(const Nas *nas,struct in_addr ip,int fd,uint32_t so,uint32_t eo,const char *name) {
     static unsigned char buf[65536];
     char b[512], dir[200], path[240], part[250];
@@ -889,14 +890,14 @@ static int up_clip(const Nas *nas,struct in_addr ip,int fd,uint32_t so,uint32_t 
     if(code==331) code=ftp_do(s,b,sizeof b,"PASS",nas->pass);
     if(code!=230) goto out;
     rc=-2;
-    if(ftp_do(s,b,sizeof b,"TYPE","I")!=200) goto out;
+    if((code=ftp_do(s,b,sizeof b,"TYPE","I"))!=200) goto out;
     size_t dl=strlen(nas->dir);
     snprintf(dir,sizeof dir,"%s%s%.10s",nas->dir,dl&&nas->dir[dl-1]=='/'?"":"/",name);
     if(dl>1) ftp_do(s,b,sizeof b,"MKD",nas->dir);     /* 257, or 550 when it exists */
     ftp_do(s,b,sizeof b,"MKD",dir);
     snprintf(path,sizeof path,"%s/%s.ts",dir,name+11); snprintf(part,sizeof part,"%s.part",path);
     unsigned long v[6]; char *q;                       /* 227 ... (h1,h2,h3,h4,p1,p2) */
-    if(ftp_do(s,b,sizeof b,"PASV",NULL)!=227||!(q=strchr(b,'('))) goto out;
+    if((code=ftp_do(s,b,sizeof b,"PASV",NULL))!=227||!(q=strchr(b,'('))) goto out;
     for(int i=0;i<6;i++) {char *e; v[i]=strtoul(q+1,&e,10); if(e==q+1||v[i]>255||*e!=(i<5?',':')')) goto out; q=e;}
     unsigned p1=(unsigned)v[4], p2=(unsigned)v[5];
     if((d=ftp_tcp(ip,(int)(p1*256+p2)))<0) goto out;   /* the control address, not the advertised one */
@@ -907,15 +908,17 @@ static int up_clip(const Nas *nas,struct in_addr ip,int fd,uint32_t so,uint32_t 
         if(stopping||now_ms()>deadline) goto out;
         ssize_t r=pread(fd,buf,n,at); if(r<=0) {bad=1;break;}
         at+=(uint32_t)r;
-        if(stream_data(&c,buf,(size_t)r)||send_all(d,c.queue+c.sent,c.len-c.sent)) goto out;
+        if(stream_data(&c,buf,(size_t)r)) goto out;
+        if(send_all(d,c.queue+c.sent,c.len-c.sent)) {close(d);d=-1;code=ftp_reply(s,b,sizeof b);goto out;}
         total+=c.len-c.sent; c.len=c.sent=0;
     }
     close(d); d=-1;
-    if(ftp_reply(s,b,sizeof b)!=226) goto out;
+    if((code=ftp_reply(s,b,sizeof b))!=226) goto out;
     if(!total||bad) {ftp_do(s,b,sizeof b,"DELE",part); rc=1; goto out;}
-    if(ftp_do(s,b,sizeof b,"RNFR",part)!=350||ftp_do(s,b,sizeof b,"RNTO",path)!=250) goto out;
+    if((code=ftp_do(s,b,sizeof b,"RNFR",part))!=350||(code=ftp_do(s,b,sizeof b,"RNTO",path))!=250) goto out;
     ftp_do(s,b,sizeof b,"QUIT",NULL); rc=0;
 out:
+    if(rc==-2&&code>=400&&code!=426) rc=-3;           /* 426: the data connection broke */
     if(d>=0) close(d);
     close(s); free(c.queue); free(c.ts);
     return rc;
@@ -987,9 +990,10 @@ static void uploader(int notify) {
             snprintf(hiv,sizeof hiv,"%s/hiv%05u.mp4",sd,s[i].file);
             int fd=open(hiv,O_RDONLY), rc=fd<0?1:up_clip(&nas,ip,fd,s[i].so,s[i].eo,name);
             if(fd>=0) close(fd);
-            /* Unreachable: try again at the next wake. Failing after login twice:
-             * skip this clip, so one bad clip cannot hold back the newer ones. */
-            if(rc==-1) {fails=3;fprintf(stderr,"upload: unreachable\n");break;}
+            /* Unreachable or refused by the server: try again at the next wake.
+             * A transfer failing twice: skip this clip, so one bad clip cannot
+             * hold back the newer ones. */
+            if(rc==-1||rc==-3) {fails=3;fprintf(stderr,"upload: %s\n",rc==-1?"unreachable":"refused");break;}
             if(rc==-2) {
                 fails++;
                 if(s[i].st!=failed_st) {failed_st=s[i].st;break;}

@@ -57,9 +57,11 @@ recordings, and each becomes its own clip:
   overwritten, is skipped;
 - the last sent clip is remembered on the SD card (`cp4-upload.state`). The
   first run only marks the existing recordings as sent;
-- if the server is unreachable, clips stay on the SD card and go out after
-  later events: up to 8 per wake, none older than 3 days, only from the two
-  newest recording files. A clip that fails twice after login is skipped;
+- if the server is unreachable or refuses the upload (no space, no
+  permission), clips stay on the SD card and go out after later events: up to
+  8 per wake, none older than 3 days, only from the two newest recording
+  files. A clip whose transfer breaks off twice is skipped; its `.part` file
+  stays on the server;
 - the upload never wakes the camera. It holds sleep only while sending: at
   most 60 s per clip; no new clip is started after 90 s in a wake, and
   120 s is the hard limit. An unreachable server costs one
@@ -68,7 +70,9 @@ recordings, and each becomes its own clip:
 On the server, create an FTP account for the camera that can write to one
 folder only, enable passive mode, and let only the camera's address reach
 port 21 and the passive port range (firewall on the server and between
-VLANs). `host` must be an IPv4 address.
+VLANs). `host` must be an IPv4 address. A daily job on the server can delete
+old clips and leftover `.part` files, for example:
+`find <folder> -type f \( -mtime +90 -o -name '*.part' -mtime +0 \) -delete`.
 
 ## 3. Build
 
