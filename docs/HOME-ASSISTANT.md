@@ -2,6 +2,9 @@
 
 ## MQTT entities
 
+Needs the MQTT integration and a broker, e.g. the Mosquitto add-on, with a
+login for the camera (see [BUILD.md](BUILD.md)).
+
 cp4-mqtt publishes retained discovery under `homeassistant/` for one device,
 **CP4 Doorbell**. State topics are `cp4/<serial>/...`; `cp4/<serial>/status`
 is `online` while the camera is awake, set to `offline` by the last will.
@@ -9,7 +12,7 @@ is `online` while the camera is awake, set to `offline` by the last will.
 | Entity | Type | Notes |
 |---|---|---|
 | Doorbell | event (`doorbell`, `press`) | Presses that wake the camera and presses while awake |
-| Home button | event (`button`, `press`) | The button under the screen (name from the EZVIZ manual) |
+| Home button | event (`button`, `press`) | The button under the screen |
 | Motion | binary_sensor | PIR wake |
 | Awake | binary_sensor | Linux is up. Goes off ~15 s after the camera sleeps (last will) |
 | Wake reason | sensor (enum) | `home`, `doorbell`, `network`, `motion`, `other` |
@@ -44,15 +47,26 @@ keep their last value.
    ```
 3. Add the streams from `ha/go2rtc.example.yaml` to a go2rtc instance that
    allows `exec:` sources.
-4. Create a Generic Camera on `rtsp://127.0.0.1:8554/cp4` (and `cp4_sd`) with
-   preload, recording and still-image polling **off**.
+4. Create a Generic Camera per stream, for example with the API of that
+   go2rtc instance on `localhost:1984`:
+   - still image URL `http://127.0.0.1:1984/api/frame.jpeg?src=cp4_sd`;
+   - stream source `http://127.0.0.1:1984/api/stream.ts?src=cp4_sd`;
 
-Browsers cannot play HEVC over WebRTC (except Safari/Edge with HEVC support).
+   and the same with `src=cp4` for the main stream. Keep preload and
+   recording **off**. Every still image or stream that finds the camera
+   asleep wakes it: take snapshots only while it is awake anyway (see
+   [Network wake budget](#network-wake-budget)).
+
+HEVC over WebRTC plays only in some browsers, depending on browser and
+hardware.
 Use an MSE player (e.g. the WebRTC Camera card) for the main stream. Or switch
-the 720p sub stream to H.264 with `tools/cp4_sub_codec.sh`:
-1. run `sh cp4_sub_codec.sh check`, then `sh cp4_sub_codec.sh 1` on the camera;
+the 720p sub stream to H.264 with `tools/cp4_sub_codec.sh`. The script is not
+part of the image: it needs SSH on the camera (an image built with
+`CP4_TINYSSHD`) and runs over SSH while the camera is awake:
+1. `ssh -p 2222 root@<camera> 'sh -s -- check' < tools/cp4_sub_codec.sh`, then
+   the same with `1` instead of `check`;
 2. let the camera sleep normally once, which saves the setting;
-3. `sh cp4_sub_codec.sh 10` reverts it.
+3. the same command with `10` reverts it.
 
 ## Two-way audio
 
@@ -121,7 +135,8 @@ firmware itself is talking). The camera must already be awake.
 ## Network wake budget
 
 Every stream start that finds the camera asleep costs one network wake, and
-the Wi-Fi module drops LAN wake packets after about 99 per day. Avoid:
+on our camera the Wi-Fi module stopped answering LAN wake packets after about
+99 in a day (an observation on one unit, not a specification). Avoid:
 
 - automations that take snapshots in a loop while the camera may already be
   asleep: `Awake` turns off only ~15 s after the camera sleeps;

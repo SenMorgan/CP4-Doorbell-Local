@@ -1,5 +1,5 @@
 /*
- * cp4-mqtt: report EZVIZ CP4 doorbell state to Home Assistant over MQTT.
+ * cp4-mqtt: report CP4 doorbell state to Home Assistant over MQTT.
  *
  * Runs once per Linux boot (the camera powers Linux down when it sleeps).
  * initrun.sh restarts it if it exits; the wake event is sent only once per

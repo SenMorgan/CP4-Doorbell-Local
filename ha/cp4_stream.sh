@@ -1,5 +1,5 @@
 #!/bin/bash
-# On-demand source of the local EZVIZ CP4 for go2rtc (exec source).
+# On-demand source of the local CP4 doorbell for go2rtc (exec source).
 # go2rtc starts it only for the first viewer and kills it after the last one,
 # so the battery camera falls asleep again ~5 s later. Never run it from a timer:
 # every start is a network wake, and the Wi-Fi module allows only ~99 per day.

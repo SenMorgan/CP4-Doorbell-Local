@@ -1,5 +1,5 @@
 /*
- * cp4-video: local HTTP video server for the EZVIZ CP4 (CP4 V5.3.3 build 251118).
+ * cp4-video: local HTTP video server for the CP4 doorbell (V5.3.3 build 251118).
  * Serves the stock encoder output as /<key>/live.ps, live.ts and sub.ts, and
  * plays audio posted to /<key>/talk on the outdoor speaker. With /dav/cp4/nas.conf
  * it also uploads the event clips recorded on the SD card to an FTP server.

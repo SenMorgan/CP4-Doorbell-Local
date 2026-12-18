@@ -1,5 +1,5 @@
 #!/bin/bash
-# Two-way audio for the local EZVIZ CP4: go2rtc backchannel (exec source with
+# Two-way audio for the local CP4 doorbell: go2rtc backchannel (exec source with
 # #backchannel=1). go2rtc writes the audio from the browser microphone to stdin;
 # this script forwards it to POST /<key>/talk on the camera, which plays it on the
 # outdoor speaker.

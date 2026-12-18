@@ -40,7 +40,8 @@ Create a broker login for the camera, for example in the Mosquitto add-on
 `logins`. Its password goes into `mqtt.pass`.
 
 `device.env` is sourced as a shell script. `build.sh` accepts only plain
-values: letters, digits and `.` `_` `-`.
+values: letters, digits and `.` `_` `-` (`:` too in `CP4_MQTT_HOST`);
+`CP4_FW_VERSION` is three numbers, e.g. `5.3.20`.
 
 ### Event clip upload (optional)
 
@@ -103,13 +104,38 @@ Check the reported `partition_free`: app0 is only 6 MiB.
 
 ## 4. Flash
 
-Follow the cp4re firmware guide: copy the image to the SD card as
-`ezviz.dav` and install it from the camera's touchscreen (Local Upgrade).
-Delete `ezviz.dav` from the card afterwards.
+> **Risk.** Flashing a modified image can leave the camera unusable.
+> Recovery is only known to work while the camera still boots to its
+> touchscreen UI; recovery from a boot loop is not validated (see cp4re
+> FIRMWARE.md, "Recovery and hard limits"). The camera's warranty may be
+> void. You do this at your own risk; the software is provided "as is" under
+> the MIT License.
+
+Details and recovery notes: cp4re
+[FIRMWARE.md, Installing](https://github.com/ptaru/cp4re/blob/main/docs/FIRMWARE.md#installing).
+
+1. Copy `$OUT/custom.dav` (default `~/cp4-local/build/out/custom.dav`) to
+   the root of a FAT32 SD card as `ezviz.dav`, and insert the card into the
+   camera.
+2. On the touchscreen, start **Local Upgrade**. Keep the camera powered and
+   leave the card in until it reports completion.
+3. The camera reboots by itself. If instead the screen freezes after the
+   upgrade reports completion, power-cycle it. Never cut power during the
+   write.
+4. Delete `ezviz.dav` from the card.
+
+The touchscreen keeps showing the vendor version: it comes from the
+unchanged `ezapp`, not from `CP4_FW_VERSION`.
+
+After the first boot, wake the camera (Home button, or walk past it). Home
+Assistant should discover a device **CP4 Doorbell** within a few seconds. Its
+firmware field shows `local-<n>`, the version of `cp4-mqtt`. If nothing
+appears:
+- check that the camera reaches `CP4_MQTT_HOST` on `CP4_MQTT_PORT`;
+- check that the broker accepts the login `CP4_MQTT_USER` with the password
+  from `mqtt.pass`: the broker log shows refused logins.
 
 Rollback works the same way, with your previous image or the official
-package. Local Upgrade needs the vendor UI to boot. That is why this image
-never touches the vendor start path.
-
-After the first boot, Home Assistant should discover a device **CP4
-Doorbell** within a few seconds of any wake.
+package, as long as the camera still boots to its touchscreen UI: Local
+Upgrade needs it. That is why the services start in the background after the
+vendor apps, and a failing service does not stop the UI.
