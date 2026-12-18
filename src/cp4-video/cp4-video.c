@@ -805,6 +805,7 @@ static void reply_close(Client *c,const char *status) {
 #define NAS_CONF "/dav/cp4/nas.conf"      /* host=IPv4 port= user= pass= dir= */
 #define SD_DIR "/mnt/mmc01"
 #define UP_STATE "cp4-upload.state"
+#define UP_STATUS "/tmp/cp4-upload"         /* last outcome, read by cp4-mqtt */
 #define UP_PER_WAKE 8                     /* clips per wake at most (catch-up after an outage) */
 #define UP_MAX_AGE (3*86400)              /* older pending clips are skipped */
 #define UP_SEG_MAX (32u<<20)
@@ -955,11 +956,19 @@ static int up_scan(int idx,uint32_t after,Seg *out,int max,uint32_t *newest) {
     if(n&&out[n-1].st==*newest&&out[n-1].en-out[n-1].st<UP_OPEN_S) n--;
     return n;
 }
-static void up_save(const char *sd,uint32_t v) {
-    char p[160], t[168]; snprintf(p,sizeof p,"%s/%s",sd,UP_STATE); snprintf(t,sizeof t,"%s.new",p);
-    char l[16]; int n=snprintf(l,sizeof l,"%u\n",v), f=open(t,O_WRONLY|O_CREAT|O_TRUNC,0644);
+static void put_line(const char *p,const char *l) {   /* whole or not at all */
+    char t[176]; snprintf(t,sizeof t,"%s.new",p);
+    int n=(int)strlen(l), f=open(t,O_WRONLY|O_CREAT|O_TRUNC,0644);
     if(f<0) return;
     int ok=write(f,l,(size_t)n)==n&&!fsync(f); close(f); if(ok) rename(t,p);
+}
+static void up_save(const char *sd,uint32_t v) {
+    char p[160], l[16]; snprintf(p,sizeof p,"%s/%s",sd,UP_STATE); snprintf(l,sizeof l,"%u\n",v); put_line(p,l);
+}
+/* "<ok|skipped|unreachable|refused>[ YYYY-MM-DD/HHMMSS.ts]" */
+static void up_status(const char *st,const char *name) {
+    char l[48]; snprintf(l,sizeof l,"%s%s%s%s\n",st,name?" ":"",name?name:"",name?".ts":"");
+    fprintf(stderr,"upload: %s",l); put_line(UP_STATUS,l);
 }
 static void uploader(int notify) {
     Nas nas; struct in_addr ip;
@@ -993,14 +1002,14 @@ static void uploader(int notify) {
             /* Unreachable or refused by the server: try again at the next wake.
              * A transfer failing twice: skip this clip, so one bad clip cannot
              * hold back the newer ones. */
-            if(rc==-1||rc==-3) {fails=3;fprintf(stderr,"upload: %s\n",rc==-1?"unreachable":"refused");break;}
+            if(rc==-1||rc==-3) {fails=3;up_status(rc==-1?"unreachable":"refused",NULL);break;}
             if(rc==-2) {
                 fails++;
                 if(s[i].st!=failed_st) {failed_st=s[i].st;break;}
                 rc=1;
             }
             after=s[i].st; up_save(sd,after); sent+=!rc;
-            fprintf(stderr,"upload: %s %s\n",name,rc?"skipped":"sent");
+            up_status(rc?"skipped":"ok",name);
         }
         busy+=now_ms()-t0;
         if(write(notify,"R",1)!=1) break;

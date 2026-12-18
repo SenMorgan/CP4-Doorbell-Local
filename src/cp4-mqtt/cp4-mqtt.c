@@ -67,11 +67,13 @@
                                  cleared: Linux powers off); going to sleep turns the screen on */
 #define STATE_EVERY_MS 2000
 
-#define FW_VERSION "local-18"
+#define FW_VERSION "local-19"
 /* Shared with cp4-video (tmpfs). */
 #define TALK_STATE "/tmp/cp4-talk.state"      /* 1 talking, 0 not */
 #define TALK_VOLUME "/tmp/cp4-talk-volume"    /* 0..100 */
 #define TALK_VOLUME_DEFAULT 60
+#define UPLOAD "/tmp/cp4-upload"           /* cp4-video: "<state>[ <clip>]" */
+#define NAS_CONF "/dav/cp4/nas.conf"        /* clip upload configured */
 #define TALK_VAD "/tmp/cp4-talk-vad"          /* voice threshold, dBFS */
 #define TALK_VAD_DEFAULT (-42)
 /* Doorbell presses already sent this boot (tmpfs): a restart neither repeats
@@ -390,6 +392,16 @@ static int discovery(void) {
         "\"min\":-70,\"max\":-20,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"dBFS\",\"retain\":true,"
         "\"command_topic\":\"%s/talk_vad/set\",\"state_topic\":\"%s/talk_vad\"", base, base);
     rc |= disc("number", "talk_vad", f);
+
+    if (access(NAS_CONF, F_OK) == 0) {   /* clip upload by cp4-video */
+        snprintf(f, sizeof f, "\"name\":\"Clip upload\",\"device_class\":\"enum\","
+            "\"options\":[\"ok\",\"skipped\",\"unreachable\",\"refused\"],\"entity_category\":\"diagnostic\","
+            "\"icon\":\"mdi:cloud-upload\",\"state_topic\":\"%s/upload\"", base);
+        rc |= disc("sensor", "upload", f);
+        snprintf(f, sizeof f, "\"name\":\"Last clip\",\"icon\":\"mdi:filmstrip\","
+            "\"entity_category\":\"diagnostic\",\"state_topic\":\"%s/upload_clip\"", base);
+        rc |= disc("sensor", "upload_clip", f);
+    }
     return rc;
 }
 
@@ -439,6 +451,7 @@ static void write_int_file(const char *path, long v) {
 static int talk_volume = -1;                       /* -1: no command seen yet */
 static int talk_volume_published = -1;
 static int talk_vad = 1, talk_vad_published = 1;    /* 1: none yet (valid values are <= -20) */
+static char up_last[64];                           /* last published upload line */
 
 /* A retained number command: "<base>/<name>/set" -> value in [lo, hi]. */
 static int number_command(uint8_t type, uint8_t *b, size_t n, const char *name, int lo, int hi, int *out) {
@@ -627,6 +640,18 @@ int main(int argc, char **argv) {
         }
         int talking = read_int_file(TALK_STATE, 0) == 1;
         if (talking != last_talking && !pub_sub("talking", talking ? "ON" : "OFF", 1, 1)) last_talking = talking;
+        {   /* clip upload outcome, retained: "ok 2026-12-18/075150.ts" -> upload, upload_clip */
+            char u[64] = { 0 }; int f = open(UPLOAD, O_RDONLY);
+            if (f >= 0) {
+                ssize_t k = read(f, u, sizeof u - 1); close(f);
+                if (k > 0 && u[k - 1] == '\n' && strcmp(u, up_last)) {
+                    char *clip = strchr(u, ' '); u[k - 1] = 0;
+                    if (clip) *clip++ = 0;
+                    if ((!clip || strcmp(u, "ok") || !pub_sub("upload_clip", clip, 1, 1)) && !pub_sub("upload", u, 1, 1))
+                        { u[k - 1] = '\n'; if (clip) clip[-1] = ' '; memcpy(up_last, u, sizeof up_last); }
+                }
+            }
+        }
 
         if (mem == -1 && now >= next_mem_try) {  /* ezapp may still be starting */
             int m = open_ezapp_mem();

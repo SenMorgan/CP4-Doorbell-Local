@@ -52,9 +52,9 @@ recordings, and each becomes its own clip:
 
 - files: `<dir>/YYYY-MM-DD/HHMMSS.ts` (MPEG-TS, HEVC + AAC, camera clock),
   written as `.part` and renamed when complete; VLC and ffmpeg play them;
-- the clip starts at its first key frame, so the first 1-4 s of an event can
-  be missing; a clip without a key frame, or one the camera has already
-  overwritten, is skipped;
+- the camera starts each recording with a key frame, about 1.5 s after
+  Linux starts on a wake; a clip without a key frame, or one the camera has
+  already overwritten, is skipped;
 - the last sent clip is remembered on the SD card (`cp4-upload.state`). The
   first run only marks the existing recordings as sent;
 - if the server is unreachable or refuses the upload (no space, no
@@ -73,6 +73,13 @@ port 21 and the passive port range (firewall on the server and between
 VLANs). `host` must be an IPv4 address. A daily job on the server can delete
 old clips and leftover `.part` files, for example:
 `find <folder> -type f \( -mtime +90 -o -name '*.part' -mtime +0 \) -delete`.
+
+Browsers, and so the Home Assistant media browser, do not play MPEG-TS. A job
+on the server can remux each clip to MP4 without re-encoding, with an ffmpeg
+that has HEVC and AAC support:
+`ffmpeg -i HHMMSS.ts -map 0 -c copy -tag:v hvc1 -movflags +faststart HHMMSS.mp4`.
+Then add the folder to Home Assistant as network storage for media
+(read-only account). The "Last clip" sensor keeps the `.ts` name.
 
 ## 3. Build
 

@@ -25,6 +25,8 @@ is `online` while the camera is awake, set to `offline` by the last will.
 | Talking | binary_sensor | On while audio from Home Assistant plays on the outdoor speaker |
 | Talk volume | number, 0–100 % (config) | Speaker level for talking: 0 mute, 50 unchanged, 60 default (+2.4 dB), 100 = ×4 (+12 dB) through a limiter. Retained, so it survives sleep |
 | Talk voice threshold | number, −70…−20 dBFS (config) | Talk audio louder than this counts as voice: it is played and mutes the camera microphone. Default −42. Retained |
+| Clip upload | sensor (enum, diagnostic) | Only with `nas.conf`. Outcome of the last upload attempt: `ok`, `skipped` (clip given up), `unreachable`, `refused` (server said no: space, permission). Clips wait on the SD card while `unreachable` or `refused` |
+| Last clip | sensor (diagnostic) | Only with `nas.conf`. Path of the last uploaded clip on the server, `YYYY-MM-DD/HHMMSS.ts` |
 
 Enum values are lowercase keys: MQTT entities have no state translations,
 so Home Assistant shows the raw key with a capital first letter.
