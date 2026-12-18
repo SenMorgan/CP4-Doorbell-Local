@@ -24,6 +24,7 @@ $CP4_PRIVATE/
   device.env        serial, broker, version (from device.env.example)
   mqtt.pass         MQTT password of the camera's broker login, one line
   video.key         stream access key: hex digits, one line (16-64, use 32)
+  nas.conf          (optional) FTP server for event clip upload, see nas.conf.example
   authorized_keys   (SSH only) your ed25519 public key
   sshkeydir/        (SSH only) host key from tinysshd-makekey
 ```
@@ -40,6 +41,34 @@ Create a broker login for the camera, for example in the Mosquitto add-on
 
 `device.env` is sourced as a shell script. `build.sh` accepts only plain
 values: letters, digits and `.` `_` `-`.
+
+### Event clip upload (optional)
+
+The camera records every event (motion, doorbell) to its SD card. With
+`nas.conf` in the image, `cp4-video` sends each recorded clip to an FTP server
+once the camera has closed it, usually 10-40 s into the event, while the
+camera is awake anyway. The camera splits a long event into back-to-back
+recordings, and each becomes its own clip:
+
+- files: `<dir>/YYYY-MM-DD/HHMMSS.ts` (MPEG-TS, HEVC + AAC, camera clock),
+  written as `.part` and renamed when complete; VLC and ffmpeg play them;
+- the clip starts at its first key frame, so the first 1-4 s of an event can
+  be missing; a clip without a key frame, or one the camera has already
+  overwritten, is skipped;
+- the last sent clip is remembered on the SD card (`cp4-upload.state`). The
+  first run only marks the existing recordings as sent;
+- if the server is unreachable, clips stay on the SD card and go out after
+  later events: up to 8 per wake, none older than 3 days, only from the two
+  newest recording files. A clip that fails twice after login is skipped;
+- the upload never wakes the camera. It holds sleep only while sending: at
+  most 60 s per clip; no new clip is started after 90 s in a wake, and
+  120 s is the hard limit. An unreachable server costs one
+  connection attempt (up to 5 s, or 15 s if it accepts but does not answer).
+
+On the server, create an FTP account for the camera that can write to one
+folder only, enable passive mode, and let only the camera's address reach
+port 21 and the passive port range (firewall on the server and between
+VLANs). `host` must be an IPv4 address.
 
 ## 3. Build
 

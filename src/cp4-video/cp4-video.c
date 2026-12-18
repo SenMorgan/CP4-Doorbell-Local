@@ -1,13 +1,15 @@
 /*
  * cp4-video: local HTTP video server for the EZVIZ CP4 (CP4 V5.3.3 build 251118).
  * Serves the stock encoder output as /<key>/live.ps, live.ts and sub.ts, and
- * plays audio posted to /<key>/talk on the outdoor speaker.
+ * plays audio posted to /<key>/talk on the outdoor speaker. With /dav/cp4/nas.conf
+ * it also uploads the event clips recorded on the SD card to an FTP server.
  * Usage: cp4-video PORT BIND_IP KEYFILE   (the access key is required)
  *
  * Based on the video server proof of concept from cp4re by Tarun (@ptaru),
  * https://github.com/ptaru/cp4re (tools/video_server/cp4-video.c), MIT License,
  * Copyright (c) 2026 EZVIZ CP4 Reverse Engineering contributors.
- * Added here: MPEG-TS remux, decrypted 720p sub stream, access key, talk.
+ * Added here: MPEG-TS remux, decrypted 720p sub stream, access key, talk,
+ * event clip upload.
  */
 #define _GNU_SOURCE
 #define _FILE_OFFSET_BITS 64
@@ -25,6 +27,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -787,6 +790,219 @@ static void reply_close(Client *c,const char *status) {
     if(send(c->fd,h,(size_t)n,MSG_NOSIGNAL)<0) {}
     disconnect(c);
 }
+/* ---------- event clip upload (FTP) ----------
+ * The stock app records every event to the SD card: hivNNNNN.mp4 files hold
+ * MPEG-PS segments (the main stream, clear), index00.bin lists them: a 1280-byte
+ * header (u32 file count at +12, file in use at +20), 32 bytes per file, then
+ * 256 records of 80 bytes per file: u64 start and end time at +8/+16 (low 32
+ * bits, camera clock), u32 start and end offset in the file at +40/+44.
+ * A forked child watches the index while the camera is awake and sends each
+ * closed segment, cut at its first key frame and remuxed to MPEG-TS, to an FTP
+ * server (passive mode, binary), as <dir>/YYYY-MM-DD/HHMMSS.ts. It asks the
+ * main loop to hold sleep ('H') while it sends and lets go ('R') afterwards.
+ * The last sent segment is kept on the SD card; the first run only marks the
+ * existing recordings as sent. Without the config file nothing runs. */
+#define NAS_CONF "/dav/cp4/nas.conf"      /* host=IPv4 port= user= pass= dir= */
+#define SD_DIR "/mnt/mmc01"
+#define UP_STATE "cp4-upload.state"
+#define UP_PER_WAKE 8                     /* clips per wake at most (catch-up after an outage) */
+#define UP_MAX_AGE (3*86400)              /* older pending clips are skipped */
+#define UP_SEG_MAX (32u<<20)
+#define UP_CLIP_MS 60000                  /* one clip, connect to rename */
+#define UP_WAKE_MS 90000                  /* sending per wake, all clips */
+#define UP_WATCHDOG_MS 120000             /* main loop: longest sleep hold for an upload */
+typedef struct { char host[64], user[64], pass[96], dir[128]; int port; } Nas;
+#define UP_OPEN_S 6                       /* shorter newest segment: still recording */
+typedef struct { uint32_t st, so, eo, file, en; } Seg;
+static uint32_t rd32(const uint8_t *p) {uint32_t v; memcpy(&v,p,4); return v;}
+/* "YYYY-MM-DD/HHMMSS" of a camera-clock time (days to civil date, Hinnant). */
+static void up_name(uint32_t t,char *o,size_t sz) {
+    uint32_t d=t/86400, r=t%86400; int64_t z=(int64_t)d+719468, era=z/146097;
+    unsigned doe=(unsigned)(z-era*146097), yoe=(doe-doe/1460+doe/36524-doe/146096)/365;
+    unsigned doy=doe-(365*yoe+yoe/4-yoe/100), mp=(5*doy+2)/153, day=doy-(153*mp+2)/5+1, mon=mp<10?mp+3:mp-9;
+    unsigned yr=(unsigned)(yoe+era*400+(mon<=2));
+    snprintf(o,sz,"%04u-%02u-%02u/%02u%02u%02u",yr,mon,day,r/3600,r/60%60,r%60);
+}
+static int nas_load(const char *path,Nas *n) {
+    char t[1024], *l, *save=NULL; int f=open(path,O_RDONLY); if(f<0) return -1;
+    ssize_t r=read(f,t,sizeof t-1); close(f); if(r<=0) return -1;
+    t[r]=0; memset(n,0,sizeof *n); n->port=21; strcpy(n->dir,"/");
+    for(l=strtok_r(t,"\r\n",&save);l;l=strtok_r(NULL,"\r\n",&save)) {
+        char *v=strchr(l,'='); if(!v) continue; *v++=0;
+        if(!strcmp(l,"host")) snprintf(n->host,sizeof n->host,"%s",v);
+        else if(!strcmp(l,"user")) snprintf(n->user,sizeof n->user,"%s",v);
+        else if(!strcmp(l,"pass")) snprintf(n->pass,sizeof n->pass,"%s",v);
+        else if(!strcmp(l,"dir")&&v[0]=='/') snprintf(n->dir,sizeof n->dir,"%s",v);
+        else if(!strcmp(l,"port")) n->port=atoi(v);
+    }
+    return n->host[0]&&n->user[0]&&n->port>0&&n->port<65536?0:-1;
+}
+static int ftp_tcp(struct in_addr ip,int port) {
+    int s=socket(AF_INET,SOCK_STREAM,0); if(s<0) return -1;
+    struct timeval tv={5,0};                           /* connect */
+    setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
+    struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(port),.sin_addr=ip};
+    if(connect(s,(void *)&a,sizeof a)) {close(s);return -1;}
+    tv.tv_sec=15;
+    setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&tv,sizeof tv); setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&tv,sizeof tv);
+    return s;
+}
+/* Reply code of the next (possibly multi-line) reply; b keeps its last line. */
+static int ftp_reply(int s,char *b,size_t sz) {
+    int code=0;
+    for(;;) {
+        size_t n=0; char ch;
+        for(;;) {
+            if(recv(s,&ch,1,0)!=1) return -1;
+            if(ch=='\n') break;
+            if(ch!='\r'&&n+1<sz) b[n++]=ch;
+        }
+        b[n]=0;
+        if(n>=3&&b[0]>='1'&&b[0]<='5'&&b[1]>='0'&&b[1]<='9'&&b[2]>='0'&&b[2]<='9') {
+            int c=(b[0]-'0')*100+(b[1]-'0')*10+(b[2]-'0');
+            if(!code) code=c;
+            if(c==code&&(n==3||b[3]==' ')) return code;
+        }
+    }
+}
+static int ftp_do(int s,char *b,size_t sz,const char *cmd,const char *arg) {
+    char l[320]; int n=snprintf(l,sizeof l,"%s%s%s\r\n",cmd,arg?" ":"",arg?arg:"");
+    if(n<0||(size_t)n>=sizeof l||send(s,l,(size_t)n,MSG_NOSIGNAL)!=n) return -1;
+    return ftp_reply(s,b,sz);
+}
+static int send_all(int s,const unsigned char *p,size_t n) {
+    while(n) {ssize_t w=send(s,p,n,MSG_NOSIGNAL); if(w<=0) return -1; p+=w; n-=(size_t)w;}
+    return 0;
+}
+/* Send bytes [so, eo) of fd as MPEG-TS to <dir>/<name>.ts within UP_CLIP_MS.
+ * 0 sent; 1 nothing to send (no key frame, or the recording is unreadable);
+ * -1 server unreachable or login refused; -2 failed after login. */
+static int up_clip(const Nas *nas,struct in_addr ip,int fd,uint32_t so,uint32_t eo,const char *name) {
+    static unsigned char buf[65536];
+    char b[512], dir[200], path[240], part[250];
+    int rc=-1, d=-1, code, bad=0, s=ftp_tcp(ip,nas->port); size_t total=0;
+    uint64_t deadline=now_ms()+UP_CLIP_MS;
+    Client c; memset(&c,0,sizeof c);
+    if(s<0) return -1;
+    if(ftp_reply(s,b,sizeof b)!=220) goto out;
+    code=ftp_do(s,b,sizeof b,"USER",nas->user);
+    if(code==331) code=ftp_do(s,b,sizeof b,"PASS",nas->pass);
+    if(code!=230) goto out;
+    rc=-2;
+    if(ftp_do(s,b,sizeof b,"TYPE","I")!=200) goto out;
+    size_t dl=strlen(nas->dir);
+    snprintf(dir,sizeof dir,"%s%s%.10s",nas->dir,dl&&nas->dir[dl-1]=='/'?"":"/",name);
+    if(dl>1) ftp_do(s,b,sizeof b,"MKD",nas->dir);     /* 257, or 550 when it exists */
+    ftp_do(s,b,sizeof b,"MKD",dir);
+    snprintf(path,sizeof path,"%s/%s.ts",dir,name+11); snprintf(part,sizeof part,"%s.part",path);
+    unsigned long v[6]; char *q;                       /* 227 ... (h1,h2,h3,h4,p1,p2) */
+    if(ftp_do(s,b,sizeof b,"PASV",NULL)!=227||!(q=strchr(b,'('))) goto out;
+    for(int i=0;i<6;i++) {char *e; v[i]=strtoul(q+1,&e,10); if(e==q+1||v[i]>255||*e!=(i<5?',':')')) goto out; q=e;}
+    unsigned p1=(unsigned)v[4], p2=(unsigned)v[5];
+    if((d=ftp_tcp(ip,(int)(p1*256+p2)))<0) goto out;   /* the control address, not the advertised one */
+    code=ftp_do(s,b,sizeof b,"STOR",part); if(code!=150&&code!=125) goto out;
+    if(!(c.ts=calloc(1,sizeof(Ts)))||!(c.queue=malloc(QUEUE))) goto out;
+    for(uint32_t at=so;at<eo;) {
+        size_t n=eo-at; if(n>sizeof buf) n=sizeof buf;
+        if(stopping||now_ms()>deadline) goto out;
+        ssize_t r=pread(fd,buf,n,at); if(r<=0) {bad=1;break;}
+        at+=(uint32_t)r;
+        if(stream_data(&c,buf,(size_t)r)||send_all(d,c.queue+c.sent,c.len-c.sent)) goto out;
+        total+=c.len-c.sent; c.len=c.sent=0;
+    }
+    close(d); d=-1;
+    if(ftp_reply(s,b,sizeof b)!=226) goto out;
+    if(!total||bad) {ftp_do(s,b,sizeof b,"DELE",part); rc=1; goto out;}
+    if(ftp_do(s,b,sizeof b,"RNFR",part)!=350||ftp_do(s,b,sizeof b,"RNTO",path)!=250) goto out;
+    ftp_do(s,b,sizeof b,"QUIT",NULL); rc=0;
+out:
+    if(d>=0) close(d);
+    close(s); free(c.queue); free(c.ts);
+    return rc;
+}
+/* Closed segments that started after `after`, oldest first (at most max), from
+ * the file in use and the one before it. *newest: latest start seen (also of a
+ * segment still recording). */
+static int up_scan(int idx,uint32_t after,Seg *out,int max,uint32_t *newest) {
+    static uint8_t tab[256*80]; uint8_t h[24]; int n=0;
+    if(pread(idx,h,sizeof h,0)!=(ssize_t)sizeof h) return -1;
+    uint32_t files=rd32(h+12), cur=rd32(h+20);
+    if(!files||files>4096||cur>=files) return -1;
+    uint32_t list[2]={cur?cur-1:files-1,cur};
+    for(int k=0;k<2;k++) {
+        if(!k&&list[0]==list[1]) continue;
+        if(pread(idx,tab,sizeof tab,1280+(off_t)files*32+(off_t)list[k]*sizeof tab)!=(ssize_t)sizeof tab) return -1;
+        for(int i=0;i<256;i++) {
+            const uint8_t *r=tab+i*80;
+            uint32_t st=rd32(r+8), en=rd32(r+16), so=rd32(r+40), eo=rd32(r+44);
+            if(!st||en<=st||eo<=so||eo-so>UP_SEG_MAX) continue;
+            if(st>*newest) *newest=st;
+            if(st<=after) continue;
+            int j;                                     /* keep the oldest max, sorted */
+            if(n<max) j=n++;
+            else if(st<out[max-1].st) j=max-1;
+            else continue;
+            while(j>0&&out[j-1].st>st) {out[j]=out[j-1];j--;}
+            out[j]=(Seg){st,so,eo,list[k],en};
+        }
+    }
+    /* A segment's record is written about 3 s after it starts (lasting 3 s) and
+     * again when it closes; closed ones last 7 s or more. Only the newest one can
+     * still be recording. */
+    if(n&&out[n-1].st==*newest&&out[n-1].en-out[n-1].st<UP_OPEN_S) n--;
+    return n;
+}
+static void up_save(const char *sd,uint32_t v) {
+    char p[160], t[168]; snprintf(p,sizeof p,"%s/%s",sd,UP_STATE); snprintf(t,sizeof t,"%s.new",p);
+    char l[16]; int n=snprintf(l,sizeof l,"%u\n",v), f=open(t,O_WRONLY|O_CREAT|O_TRUNC,0644);
+    if(f<0) return;
+    int ok=write(f,l,(size_t)n)==n&&!fsync(f); close(f); if(ok) rename(t,p);
+}
+static void uploader(int notify) {
+    Nas nas; struct in_addr ip;
+    const char *conf=getenv("CP4_NAS_CONF"), *sd=getenv("CP4_SD");
+    if(!conf) conf=NAS_CONF;
+    if(!sd) sd=SD_DIR;
+    if(nas_load(conf,&nas)||inet_pton(AF_INET,nas.host,&ip)!=1) {fprintf(stderr,"upload: bad config\n");_exit(0);}
+    char p[160]; uint32_t after=0; int known=0;
+    snprintf(p,sizeof p,"%s/%s",sd,UP_STATE);
+    int sf=open(p,O_RDONLY);
+    if(sf>=0) {char t[16]={0}; char *e; if(read(sf,t,sizeof t-1)>0) {unsigned long v=strtoul(t,&e,10); if(e!=t) {after=(uint32_t)v;known=1;}} close(sf);}
+    snprintf(p,sizeof p,"%s/index00.bin",sd);
+    int sent=0, fails=0; uint32_t failed_st=0; uint64_t busy=0;
+    while(!stopping&&sent<UP_PER_WAKE&&fails<3&&busy<UP_WAKE_MS&&getppid()!=1) {
+        sleep(2);
+        Seg s[UP_PER_WAKE]; uint32_t newest=0;
+        int idx=open(p,O_RDONLY); if(idx<0) continue;
+        int n=up_scan(idx,after,s,UP_PER_WAKE-sent,&newest); close(idx);
+        if(n<0) continue;
+        if(!known) {after=newest;known=1;up_save(sd,after);continue;}
+        if(!n) continue;
+        if(write(notify,"H",1)!=1) break;
+        uint64_t t0=now_ms();
+        for(int i=0;i<n&&now_ms()-t0+busy<UP_WAKE_MS;i++) {
+            char name[24], hiv[176];
+            if(time(NULL)>(time_t)s[i].st+UP_MAX_AGE) {after=s[i].st;up_save(sd,after);continue;}
+            up_name(s[i].st,name,sizeof name);
+            snprintf(hiv,sizeof hiv,"%s/hiv%05u.mp4",sd,s[i].file);
+            int fd=open(hiv,O_RDONLY), rc=fd<0?1:up_clip(&nas,ip,fd,s[i].so,s[i].eo,name);
+            if(fd>=0) close(fd);
+            /* Unreachable: try again at the next wake. Failing after login twice:
+             * skip this clip, so one bad clip cannot hold back the newer ones. */
+            if(rc==-1) {fails=3;fprintf(stderr,"upload: unreachable\n");break;}
+            if(rc==-2) {
+                fails++;
+                if(s[i].st!=failed_st) {failed_st=s[i].st;break;}
+                rc=1;
+            }
+            after=s[i].st; up_save(sd,after); sent+=!rc;
+            fprintf(stderr,"upload: %s %s\n",name,rc?"skipped":"sent");
+        }
+        busy+=now_ms()-t0;
+        if(write(notify,"R",1)!=1) break;
+    }
+    _exit(0);
+}
 int main(int argc,char **argv) {
     if(argc!=4) {fprintf(stderr,"usage: cp4-video PORT BIND_IP KEYFILE\n");return 2;}
     int port=atoi(argv[1]);
@@ -814,16 +1030,37 @@ int main(int argc,char **argv) {
         close(listener);close(command);close(reply);waitpid(guard,NULL,0);return 1;
     }
     talk_state(0);
+    /* Clip upload child: it gets neither the guardian pipes nor the listener. */
+    int upfd=-1,upload_busy=0; pid_t upid=-1; uint64_t upload_since=0;
+    {
+        const char *conf=getenv("CP4_NAS_CONF"); int up[2];
+        if(access(conf?conf:NAS_CONF,R_OK)==0&&pipe(up)==0) {
+            upid=fork();
+            if(upid==0) {close(up[0]);close(command);close(reply);close(listener);uploader(up[1]);}
+            close(up[1]);
+            if(upid<0) close(up[0]); else {upfd=up[0];fcntl(upfd,F_SETFL,O_NONBLOCK);}
+        }
+    }
     fprintf(stderr,"cp4-video listening %s:%d GET /<key>/live.ps|live.ts|sub.ts, POST /<key>/talk\n",bind_ip,port);
     while(!stopping) {
         if(waitpid(guard,NULL,WNOHANG)==guard) {
             fprintf(stderr,"sleep guardian exited; closing streams\n");break;
         }
-        struct pollfd f[CLIENTS+1];f[0]=(struct pollfd){listener,POLLIN,0};
+        struct pollfd f[CLIENTS+2];f[0]=(struct pollfd){listener,POLLIN,0};
         for(int i=0;i<CLIENTS;i++) f[i+1]=(struct pollfd){clients[i].fd,
             POLLIN|(clients[i].len>clients[i].sent?POLLOUT:0),0};
-        if(poll(f,CLIENTS+1,talk_on?10:20)<0 && errno!=EINTR) break;
+        f[CLIENTS+1]=(struct pollfd){upfd,POLLIN,0};
+        if(poll(f,CLIENTS+2,talk_on?10:20)<0 && errno!=EINTR) break;
         uint64_t now=now_ms();
+        if(upfd>=0&&f[CLIENTS+1].revents) {
+            char m[16]; ssize_t n=read(upfd,m,sizeof m);
+            if(n>0) {int b=m[n-1]=='H'; if(b&&!upload_busy) upload_since=now; upload_busy=b;}
+            else if(n==0||(errno!=EAGAIN&&errno!=EINTR)) {close(upfd);upfd=-1;upload_busy=0;}
+        }
+        if(upload_busy&&now-upload_since>UP_WATCHDOG_MS) {     /* stuck: stop uploading this wake */
+            fprintf(stderr,"upload: too long\n");
+            kill(upid,SIGKILL);close(upfd);upfd=-1;upload_busy=0;
+        }
         if(f[0].revents&POLLIN) {
             int fd=accept(listener,NULL,NULL),slot=-1;
             for(int i=0;i<CLIENTS;i++) if(clients[i].fd<0) {slot=i;break;}
@@ -922,9 +1159,13 @@ int main(int argc,char **argv) {
         /* Leave talk mode only after the DSP has played the ring out. */
         if(talk_on&&talk_draining&&!tn&&now-talk_last_frame>=400) talk_stop(command,reply);
         int active=talk_on;for(int i=0;i<CLIENTS;i++)active+=clients[i].fd>=0&&clients[i].stream;
+        if(upload_busy&&!held) {
+            if(hold_command(command,reply,'H')) {held=1;fprintf(stderr,"sleep hold acquired (upload)\n");}
+            else {fprintf(stderr,"sleep hold failed; upload stopped\n");kill(upid,SIGKILL);close(upfd);upfd=-1;upload_busy=0;}
+        }
         if(!active) {
             positioned=0;
-            if(held) {
+            if(held&&!upload_busy) {
                 if(!ever_connected&&now<startup_until)continue;
                 if(!hold_command(command,reply,'R')) {fprintf(stderr,"sleep restore failed\n");break;}
                 held=0;fprintf(stderr,"sleep hold released\n");
@@ -971,6 +1212,11 @@ int main(int argc,char **argv) {
     }
     for(int i=0;i<CLIENTS;i++)if(clients[i].fd>=0)disconnect(&clients[i]);
     talk_stop(command,reply);
+    if(upid>0) {
+        kill(upid,SIGTERM);
+        for(int i=0;i<20&&waitpid(upid,NULL,WNOHANG)==0;i++) usleep(100000);
+        kill(upid,SIGKILL);waitpid(upid,NULL,0);
+    }
     close(listener);if(arena)shmdt(arena);if(control)shmdt(control);
     close(command);close(reply);waitpid(guard,NULL,0);return 0;
 }

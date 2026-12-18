@@ -12,12 +12,14 @@ small services to the unmodified vendor firmware:
   (main 1728×1080 HEVC + AAC, sub 1280×720), protected by an access key.
   go2rtc consumes them natively: no transcoding. It also plays audio from
   Home Assistant on the outdoor speaker (two-way audio through the go2rtc
-  backchannel, half duplex by voice level).
+  backchannel, half duplex by voice level). Optionally it uploads every
+  event clip the camera records on its SD card to an FTP server (a NAS),
+  as MPEG-TS, while the camera is awake after the event anyway.
 
 The vendor apps (`ezapp`, `ezdsp`) stay byte-for-byte unchanged. Both
 services only **read** their memory, with two exceptions in `cp4-video`:
-- while a stream is being watched or audio is playing, and for about 10 s
-  after it starts, it holds a single word in `ezapp` that keeps the camera
+- while a stream is being watched, audio is playing or a clip is being
+  uploaded, and for about 10 s after it starts, it holds a single word in `ezapp` that keeps the camera
   from going to sleep, then sets it back to its normal value;
 - during a talk session it switches `ezdsp`'s two talk flags and the speaker
   amplifier, and writes the audio into `ezdsp`'s talk ring. Everything is
@@ -60,6 +62,8 @@ finding the addresses again.
                                        ▲                 ▲
                      UDP 50161 wake ───┼─────────────────┘ ha/cp4_stream.sh
                      POST /talk ───────┘ ha/cp4_talk.sh (go2rtc backchannel, no wake)
+
+              SD card event clips ──► cp4-video ──FTP──► NAS (optional, nas.conf)
 ```
 
 The CP4 powers Linux off whenever it sleeps, so everything happens per wake:
@@ -83,7 +87,11 @@ budget is used. Never wake the camera from a timer or a polling automation.
   Whoever has the key can watch the camera and talk through its speaker.
 - Never expose port 8080, the optional SSH port 2222 or the wake port to the
   internet.
-- A built image contains your MQTT password, stream key and SSH host key.
+- Clip upload uses plain FTP: the login and the video cross the LAN
+  unencrypted. Give the camera its own FTP account that can write to one
+  folder only, and allow only the camera's address to reach the FTP ports.
+- A built image contains your MQTT password, stream key, FTP login and SSH
+  host key.
   Never share or publish `custom.dav`. Delete `ezviz.dav` from the SD card
   after flashing.
 

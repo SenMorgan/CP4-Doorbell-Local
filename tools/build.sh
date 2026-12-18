@@ -7,7 +7,7 @@
 #
 # Settings come from the environment (see docs/BUILD.md):
 #   CP4_PRIVATE   folder with your device files (default ~/cp4-local/keys):
-#                 device.env, mqtt.pass, video.key [, authorized_keys, sshkeydir/]
+#                 device.env, mqtt.pass, video.key [, nas.conf, authorized_keys, sshkeydir/]
 #   CP4_BASE      official firmware package (cp4.dav), never modified
 #   CP4RE         checkout of https://github.com/ptaru/cp4re
 #   CP4_TINYSSHD  static ARM tinysshd built per cp4re docs/APP0-SSH.md;
@@ -21,7 +21,9 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 CP4_PRIVATE=${CP4_PRIVATE:-$HOME/cp4-local/keys}
 ZIG=${ZIG:-zig}
 OUT=${OUT:-$HOME/cp4-local/build/out}
-CFLAGS=(-target arm-linux-musleabihf -mcpu=cortex_a9 -mfloat-abi=hard -Os -static -s)
+# No unwind tables: plain C, nothing unwinds; saves room in the 6 MiB app0.
+CFLAGS=(-target arm-linux-musleabihf -mcpu=cortex_a9 -mfloat-abi=hard -Os -static -s
+        -fno-asynchronous-unwind-tables -fno-unwind-tables)
 
 die() { echo "error: $*" >&2; exit 1; }
 
@@ -53,6 +55,16 @@ done
 # cp4-video refuses to start without a usable key: check it here, not on the camera.
 head -n1 "$CP4_PRIVATE/video.key" | grep -Eq '^[0-9A-Fa-f]{16,64}[[:space:]]*$' ||
   die "video.key: one line of 16-64 hex digits (openssl rand -hex 16)"
+# Optional event clip upload: checked here, cp4-video only reads it.
+NAS=0
+if [ -f "$CP4_PRIVATE/nas.conf" ]; then
+  grep -Eq '^host=([0-9]{1,3}\.){3}[0-9]{1,3}$' "$CP4_PRIVATE/nas.conf" || die "nas.conf: host=<IPv4 address> required"
+  grep -Eq '^user=[^[:space:]]+$' "$CP4_PRIVATE/nas.conf" || die "nas.conf: user= required"
+  grep -Eq '^pass=' "$CP4_PRIVATE/nas.conf" || die "nas.conf: pass= required"
+  ! grep -Eq '^dir=' "$CP4_PRIVATE/nas.conf" || grep -Eq '^dir=/[^[:space:]]*$' "$CP4_PRIVATE/nas.conf" ||
+    die "nas.conf: dir= must be an absolute path without spaces"
+  NAS=1
+fi
 [ -f "${CP4_BASE:-}" ] || die "set CP4_BASE to the official cp4.dav"
 [ -f "${CP4RE:-}/tools/make_firmware.py" ] || die "set CP4RE to a cp4re checkout"
 SSH=0
@@ -78,6 +90,7 @@ rm "$ROOT/t1"
 install -m 755 "$OUT/bin/cp4-mqtt" "$OUT/bin/cp4-video" "$ROOT/"
 install -d -m 755 "$ROOT/cp4"
 install -m 600 "$CP4_PRIVATE/mqtt.pass" "$CP4_PRIVATE/video.key" "$ROOT/cp4/"
+[ $NAS = 1 ] && install -m 600 "$CP4_PRIVATE/nas.conf" "$ROOT/cp4/"
 sed -e "s|@MQTT_HOST@|$CP4_MQTT_HOST|" -e "s|@MQTT_PORT@|$CP4_MQTT_PORT|" \
     -e "s|@MQTT_USER@|$CP4_MQTT_USER|" -e "s|@SERIAL@|$CP4_SERIAL|" \
     "$REPO/firmware/initrun-services.sh.in" > "$OUT/initrun-services.sh"

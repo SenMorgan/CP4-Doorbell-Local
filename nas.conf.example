@@ -1,0 +1,9 @@
+# Optional: upload every recorded event clip to an FTP server (plain FTP,
+# passive mode). Copy to <private folder>/nas.conf; without it nothing is sent.
+# Use a dedicated FTP account that can write only to one folder.
+host=192.0.2.20
+port=21
+user=cp4
+pass=change-me
+# Clips go to <dir>/YYYY-MM-DD/HHMMSS.ts (camera clock)
+dir=/

@@ -67,7 +67,7 @@
                                  cleared: Linux powers off); going to sleep turns the screen on */
 #define STATE_EVERY_MS 2000
 
-#define FW_VERSION "local-15"
+#define FW_VERSION "local-17"
 /* Shared with cp4-video (tmpfs). */
 #define TALK_STATE "/tmp/cp4-talk.state"      /* 1 talking, 0 not */
 #define TALK_VOLUME "/tmp/cp4-talk-volume"    /* 0..100 */
