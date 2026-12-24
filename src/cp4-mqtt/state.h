@@ -31,6 +31,10 @@ const char *wake_reason_name(int source);
 void state_set_battery(struct cp4_state *s, const int32_t words[4]);
 /* line: "<outcome>[ <clip>]" without the line feed. An unknown outcome changes nothing. */
 void state_set_upload(struct cp4_state *s, const char *line);
+/* Reads back what state_upload_line wrote: the clip counts with any outcome. */
+void state_restore_upload(struct cp4_state *s, const char *line);
+/* "<outcome>[ <last clip>]": what must outlive the boot. Length, 0 = nothing yet. */
+int state_upload_line(char *out, size_t cap, const struct cp4_state *s);
 /* Nulls what is only true while the camera is awake. */
 void state_clear_live(struct cp4_state *s);
 /* Whether everything that becomes readable a few seconds into a boot is there. */

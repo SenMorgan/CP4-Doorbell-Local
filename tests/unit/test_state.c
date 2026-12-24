@@ -89,6 +89,20 @@ static void test_upload_line(void) {
     CHECK_STR("2026-12-18/075150.ts", s.last_clip);
 }
 
+/* The last clip must not get lost when a later outcome is stored over it. */
+static void test_upload_survives_a_boot(void) {
+    struct cp4_state s = full(), next;
+    char line[64];
+    state_init(&next, "other");
+    CHECK_INT(0, state_upload_line(line, sizeof line, &next));
+    state_set_upload(&s, "unreachable");
+    CHECK(state_upload_line(line, sizeof line, &s) > 0);
+    CHECK_STR("unreachable 2026-12-18/075150.ts", line);
+    state_restore_upload(&next, line);
+    CHECK_STR("unreachable", next.clip_upload);
+    CHECK_STR("2026-12-18/075150.ts", next.last_clip);
+}
+
 static void test_ready(void) {
     struct cp4_state s;
     state_init(&s, "other");
@@ -148,6 +162,7 @@ int main(void) {
     RUN(test_all_null_document);
     RUN(test_battery_mapping);
     RUN(test_upload_line);
+    RUN(test_upload_survives_a_boot);
     RUN(test_ready);
     RUN(test_due);
     RUN(test_clear_live);

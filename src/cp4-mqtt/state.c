@@ -46,16 +46,30 @@ static int is_clip_name(const char *s) {
     return 1;
 }
 
-void state_set_upload(struct cp4_state *s, const char *line) {
+static void set_upload(struct cp4_state *s, const char *line, int clip_needs_ok) {
     static const char *const outcomes[] = { "ok", "skipped", "unreachable", "refused" };
     if (strlen(line) >= UPLOAD_LINE_MAX) return;
     size_t len = strcspn(line, " ");
     for (size_t i = 0; i < sizeof outcomes / sizeof outcomes[0]; i++) {
         if (strlen(outcomes[i]) != len || memcmp(line, outcomes[i], len)) continue;
         strcpy(s->clip_upload, outcomes[i]);
-        if (i == 0 && line[len] == ' ' && is_clip_name(line + len + 1))
+        if ((i == 0 || !clip_needs_ok) && line[len] == ' ' && is_clip_name(line + len + 1))
             strcpy(s->last_clip, line + len + 1);
     }
+}
+
+void state_set_upload(struct cp4_state *s, const char *line) {
+    set_upload(s, line, 1);
+}
+
+void state_restore_upload(struct cp4_state *s, const char *line) {
+    set_upload(s, line, 0);
+}
+
+int state_upload_line(char *out, size_t cap, const struct cp4_state *s) {
+    if (!s->clip_upload[0]) return 0;
+    int n = snprintf(out, cap, "%s%s%s", s->clip_upload, s->last_clip[0] ? " " : "", s->last_clip);
+    return n < 0 || (size_t)n >= cap ? 0 : n;
 }
 
 void state_clear_live(struct cp4_state *s) {

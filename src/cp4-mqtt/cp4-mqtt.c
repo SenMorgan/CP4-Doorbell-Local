@@ -1,761 +1,625 @@
 /*
- * cp4-mqtt: report CP4 doorbell state to Home Assistant over MQTT.
+ * cp4-mqtt: report the CP4 doorbell to Home Assistant over MQTT.
  *
- * Runs once per Linux boot (the camera powers Linux down when it sleeps).
- * initrun.sh restarts it if it exits; the wake event is sent only once per
- * boot (marker in tmpfs /tmp), so a restart does not repeat a doorbell press.
- *  - Wake reason from the kernel command line (WAKEUP_SOURCE=N):
- *      1 home button (under the screen), 2 doorbell button, 3 network wake,
- *      4 motion (PIR); anything else is reported as "other".
- *  - While awake, reads (read-only, via /proc/<pid>/mem) state that the
- *    unmodified ezapp keeps in RAM: doorbell press counter (presses while the
- *    camera is already awake) and battery/charging/temperature from the MCU.
- *    Addresses are for ezapp V5.3.3 build 251118 only; the exe MD5 is checked
- *    first and telemetry is skipped on any other build.
- *  - Publishes Home Assistant MQTT discovery (retained), events and retained
- *    state; stays connected so HA sees "awake" until the broker's last will
- *    fires after power-down.
- *  - Talk (cp4-video POST /<key>/talk): reports whether a session is active
- *    and passes the "Talk volume" number from HA to cp4-video. HA publishes
- *    that command retained, so every boot gets the last value.
+ * Runs once per Linux boot: the camera powers Linux down when it sleeps, without
+ * notice. initrun.sh restarts it if it exits. It never holds the camera awake,
+ * never wakes it and never writes to the vendor app's memory.
+ *
+ * Order of a boot: the event of the button or motion that woke the camera (QoS 1,
+ * sent once per boot: marker in tmpfs), discovery, the two retained commands, on a
+ * network wake the daily counter, then the first state document and "awake" ON.
+ * That state waits for the telemetry, which the vendor app has a few seconds into
+ * the boot (FIRST_STATE_DEADLINE_MS at most), so everything is fresh when "awake"
+ * turns on. When the vendor app starts going to sleep: a last state document
+ * without the values that are only true while awake, then "awake" OFF. The broker's
+ * last will is the fallback.
+ *
+ * The wake reason comes from the kernel command line (WAKEUP_SOURCE: 1 Home button,
+ * 2 doorbell button, 3 network, 4 motion). Telemetry and button presses while
+ * awake are read (read only) from the vendor app's memory, for the one verified
+ * build. The contract (topics, entities, payloads) is in contract.c and
+ * docs/HOME-ASSISTANT.md.
  *
  * Usage: cp4-mqtt HOST PORT USER PASSFILE SERIAL
- * Minimal MQTT 3.1.1 client (CONNECT with will/user/pass, PUBLISH QoS0/1,
- * SUBSCRIBE QoS0, PINGREQ). No TLS. Static build, no dependencies.
+ * Minimal MQTT 3.1.1 client. No TLS. Static build, no dependencies.
  */
-#define _GNU_SOURCE
 #include <arpa/inet.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdarg.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 
-#define KEEPALIVE 10          /* s; broker drops us ~15 s after power-down */
-#define TICK_MS 500           /* doorbell counter poll interval */
-#define BAT_EVERY_MS 5000     /* battery poll interval */
-#define BAT_REPUBLISH_MS 60000
+#include "commands.h"
+#include "contract.h"
+#include "events.h"
+#include "mqtt_codec.h"
+#include "platform.h"
+#include "state.h"
+#include "wake_count.h"
+
+/* Times in ms unless named otherwise. The host tests shorten them. */
+#define KEEPALIVE_S 10                    /* the broker drops us ~15 s after power-down */
+#ifndef TICK_MS
+#define TICK_MS 500
+#endif
+#ifndef PUBACK_MS
+#define PUBACK_MS 6000
+#endif
+/* The longest "awake" and the first state wait for the telemetry, counted from the
+ * broker's CONNACK. 0 publishes both at once, with unknown values. */
+#ifndef FIRST_STATE_DEADLINE_MS
+#define FIRST_STATE_DEADLINE_MS 6000
+#endif
+/* Home Assistant loses a state that follows the very first discovery of a device
+ * within 0.75 s. The camera cannot tell whether this one is the first. */
+#ifndef DISCOVERY_SETTLE_MS
+#define DISCOVERY_SETTLE_MS 1000
+#endif
+#ifndef NIGHT_SETTLE_MS
+#define NIGHT_SETTLE_MS 2000              /* right after boot day/night briefly reads "day" */
+#endif
+#ifndef COMMAND_DEFAULT_MS
+#define COMMAND_DEFAULT_MS 3000           /* no retained command by then: the default */
+#endif
+#ifndef EVENT_MAX_TRIES
+#define EVENT_MAX_TRIES 2                 /* connections on which a wake event is sent */
+#endif
+#ifndef CONNECT_TRIES
+#define CONNECT_TRIES 60                  /* Wi-Fi comes up a few seconds into the boot */
+#endif
+#ifndef CONNECT_RETRY_MS
+#define CONNECT_RETRY_MS 500
+#endif
+#ifndef MEM_RETRY_MS
+#define MEM_RETRY_MS 1000
+#endif
+#ifndef BAT_EVERY_MS
+#define BAT_EVERY_MS 5000
+#endif
+#define COUNTER_WAIT_MS 2000
+#define PKT_CAP 16384                     /* one whole discovery document */
+#define RX_CAP 512                        /* larger packets are read and dropped */
+
+/* Addresses in the verified build of the vendor app (platform_linux.c). */
+#define A_BAT 0x670454        /* int32 x4: level %, charge code, power source code, temp C */
+#define A_BAT_TS 0x5eb768     /* int32 time of the last battery poll, -1 = none yet */
+#define A_BELL_CNT 0x6161b8   /* int32 doorbell presses handled this boot */
+#define A_DAY 0x5eb490        /* int32 1 day, 0 night (valid ~5 s after boot) */
+#define A_SCREEN 0x6162c8     /* int32 0 never on this boot, 1 on, 2 off by timeout */
+#define A_WIFI 0x616e3c       /* int32 Wi-Fi signal ~0..100, 0 = not measured yet */
+#define A_RING_TIME 0x6161b4  /* int32 time of the last doorbell ring while awake */
+#define A_SCREEN_OFF 0x6162d4 /* int32 set when the screen is switched off on request */
+#define A_SLEEPING 0x670bd0   /* int32 1 once the app is going to sleep; that also
+                                 turns the screen on */
+
+/* Shared with cp4-video (tmpfs). */
+#define TALK_STATE "/tmp/cp4-talk.state"          /* 1 talking, 0 not */
+#define UPLOAD_STATUS "/tmp/cp4-upload"           /* "<outcome>[ <clip>]" */
+#define NAS_CONF "/dav/cp4/nas.conf"              /* clip upload configured */
+/* Own files. /tmp is gone on the next boot, the SD card is not. */
+#define UPLOAD_KEPT "/mnt/mmc01/cp4-mqtt.upload"
+#define EVENT_SENT "/tmp/cp4-mqtt.event-sent"
+#define EVENT_TRIES "/tmp/cp4-mqtt.event-tries"
+#define BELL_SENT "/tmp/cp4-mqtt.bell-sent"       /* presses reported this boot */
+#define COUNTED "/tmp/cp4-mqtt.wake-counted"
 
 #define SRC_HOME 1
 #define SRC_BELL 2
 #define SRC_LAN 3
 #define SRC_PIR 4
 
-/* ezapp V5.3.3 build 251118 (read-only addresses) */
-#define EZAPP_MD5 "8a4f3c1bf4f850318a17fae01305c20b"
-#define A_BAT 0x670454        /* int32 x4: level %, charge state, power source, temp C */
-#define A_BAT_TS 0x5eb768     /* int32 time_t of last MCU battery poll, -1 = none yet */
-#define A_BELL_CNT 0x6161b8   /* int32 doorbell presses handled by ezapp this boot */
-#define A_ICR 0x5eb490        /* int32 IR-cut filter: 1 day, 0 night (valid after ~5 s uptime) */
-#define A_SCREEN 0x6162c8     /* int32 0 never on this boot, 1 on, 2 off by timeout */
-#define A_WIFI 0x616e3c       /* int32 Wi-Fi signal ~0..100, 0 = not measured yet */
-#define A_RING_TIME 0x6161b4  /* int32 time_t of the last doorbell ring handled while awake */
-#define A_SCREEN_OFF 0x6162d4 /* int32 screen off-request: set when the screen is switched
-                                 off on request, e.g. the home button pressed while the screen
-                                 is on; cleared on screen-on */
-#define A_SLEEPING 0x670bd0   /* int32 set to 1 when ezapp starts going to sleep (never
-                                 cleared: Linux powers off); going to sleep turns the screen on */
-#define STATE_EVERY_MS 2000
-
-#define FW_VERSION "local-19"
-/* Shared with cp4-video (tmpfs). */
-#define TALK_STATE "/tmp/cp4-talk.state"      /* 1 talking, 0 not */
-#define TALK_VOLUME "/tmp/cp4-talk-volume"    /* 0..100 */
-#define TALK_VOLUME_DEFAULT 60
-#define UPLOAD "/tmp/cp4-upload"           /* cp4-video: "<state>[ <clip>]" */
-#define NAS_CONF "/dav/cp4/nas.conf"        /* clip upload configured */
-#define TALK_VAD "/tmp/cp4-talk-vad"          /* voice threshold, dBFS */
-#define TALK_VAD_DEFAULT (-42)
-/* Doorbell presses already sent this boot (tmpfs): a restart neither repeats
- * nor loses presses, and presses before telemetry started are not lost. */
-#define BELL_MARK "/tmp/cp4-mqtt.bell-sent"
-#define COUNT_MARK "/tmp/cp4-mqtt.wake-counted"
-#define WAKE_LIMIT 99          /* Wi-Fi module drops network wakes after 99 a day */
-/* Created once the wake event was acknowledged; /tmp is tmpfs, so it is gone
- * on the next boot. Present = this is a restart within the same boot. */
-#define EVENT_MARK "/tmp/cp4-mqtt.event-sent"
-
-static char serial[64];
-static char base[96];         /* cp4/<serial> */
 static int sock = -1;
+static int lost;                          /* the connection is unusable */
 static uint16_t next_id = 1;
 static uint64_t last_tx;
 
-static uint64_t now_ms(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+static uint8_t tx[PKT_CAP];
+static uint8_t rx[RX_CAP];
+static size_t rx_len;
+
+/* ---------- commands: the receive path only records ---------- */
+
+struct control {
+    const char *set_topic, *state_topic, *file;
+    int lo, hi, fallback;
+    int value, known;
+    int pending, pending_value;           /* accepted, not yet applied */
+    int republish;                        /* rejected: tell the current state again */
+};
+
+static struct control controls[] = {
+    { T_SET("talk_volume"), T_CTL_STATE("talk_volume"), "/tmp/cp4-talk-volume", 0, 100, 60,
+      0, 0, 0, 0, 0 },
+    { T_SET("talk_voice_threshold"), T_CTL_STATE("talk_voice_threshold"), "/tmp/cp4-talk-vad",
+      -70, -20, -42, 0, 0, 0, 0, 0 },
+};
+#define CONTROLS (sizeof controls / sizeof controls[0])
+
+static struct {
+    int waiting, suback, found;
+    uint16_t id;
+    struct wake_count stored;
+} counter;
+
+static void handle_inbound(uint8_t type) {
+    if ((type & 0xf0) == 0x90 && rx_len >= 2 && ((rx[0] << 8) | rx[1]) == counter.id)
+        counter.suback = 1;
+    if ((type & 0xf0) != 0x30) return;
+    struct mq_message m;
+    if (mq_parse_publish(type, rx, rx_len, &m)) return;
+    for (size_t i = 0; i < CONTROLS; i++) {
+        int v = 0;
+        switch (command_parse(&m, controls[i].set_topic, controls[i].lo, controls[i].hi, &v)) {
+        case CMD_ACCEPTED: controls[i].pending = 1; controls[i].pending_value = v; break;
+        case CMD_REJECTED: controls[i].republish = 1; break;
+        default: break;
+        }
+    }
+    if (counter.waiting && m.topic_len == strlen(T_WAKE_COUNT) &&
+        !memcmp(m.topic, T_WAKE_COUNT, m.topic_len)) {
+        counter.found = !wake_count_parse((const char *)m.payload, m.payload_len, &counter.stored);
+        counter.waiting = 0;
+    }
 }
 
-static void logf_(const char *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    fprintf(stderr, "cp4-mqtt: "); vfprintf(stderr, fmt, ap); fputc('\n', stderr);
-    fflush(stderr); fsync(2);   /* rare lines; keep them if power goes off (sleep) */
-    va_end(ap);
-}
+/* ---------- socket ---------- */
 
-/* ---------- MQTT ---------- */
-
-static int write_all(const void *p, size_t n) {
-    const uint8_t *b = p;
+static int send_bytes(const uint8_t *b, size_t n) {
+    if (lost || !n) return -1;
     while (n) {
         ssize_t w = write(sock, b, n);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        b += w; n -= (size_t)w;
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            lost = 1;
+            return -1;
+        }
+        b += w;
+        n -= (size_t)w;
     }
-    last_tx = now_ms();
+    last_tx = plat_now_ms();
     return 0;
 }
 
-static int read_all(void *p, size_t n, int timeout_ms) {
-    uint8_t *b = p;
+/* 0 ok, 1 nothing within timeout_ms, -1 closed or failed. */
+static int read_some(uint8_t *b, size_t n, int timeout_ms) {
     while (n) {
         struct pollfd f = { sock, POLLIN, 0 };
         int r = poll(&f, 1, timeout_ms);
         if (r < 0 && errno == EINTR) continue;
-        if (r == 0) return -1;                    /* timeout */
-        if (r < 0) return -2;
+        if (r == 0) return 1;
+        if (r < 0) return -1;
         ssize_t got = read(sock, b, n);
-        if (got <= 0) return -2;                  /* closed / error */
-        b += got; n -= (size_t)got;
+        if (got <= 0) return -1;
+        b += got;
+        n -= (size_t)got;
     }
     return 0;
 }
 
-static uint8_t pkt[4096];
-static size_t plen;
-static void put8(uint8_t v) { if (plen < sizeof pkt) pkt[plen++] = v; }
-static void put16(uint16_t v) { put8(v >> 8); put8(v & 0xff); }
-static void putstr(const char *s) {
-    size_t n = strlen(s); put16((uint16_t)n);
-    for (size_t i = 0; i < n; i++) put8((uint8_t)s[i]);
-}
-
-static int send_packet(uint8_t type_flags) {
-    uint8_t hdr[5]; size_t h = 0, rem = plen;
-    if (plen >= sizeof pkt) return -1;
-    hdr[h++] = type_flags;
-    do { uint8_t d = rem % 128; rem /= 128; if (rem) d |= 0x80; hdr[h++] = d; } while (rem);
-    if (write_all(hdr, h)) return -1;
-    return write_all(pkt, plen);
-}
-
-/* Returns packet type byte, -1 on timeout (nothing read), -2 on error. */
-static int read_packet(uint8_t *body, size_t cap, size_t *len, int timeout_ms) {
-    uint8_t t, d; size_t rem = 0, mul = 1;
-    int r = read_all(&t, 1, timeout_ms);
-    if (r) return r;
+/* Reads one packet into rx and handles it. Returns its first byte, 0 if there was
+ * none within timeout_ms (or it was too large and was dropped), -1 if the
+ * connection is gone. */
+static int receive(int timeout_ms) {
+    uint8_t type, length[4];
+    size_t n = 0, size = 0, used = 0;
+    if (lost) return -1;
+    int r = read_some(&type, 1, timeout_ms);
+    if (r == 1) return 0;
+    if (r) goto gone;
     do {
-        if (read_all(&d, 1, 2000)) return -2;
-        rem += (d & 0x7f) * mul; mul *= 128;
-    } while ((d & 0x80) && mul < 128 * 128 * 128);
-    if (rem > cap) return -2;
-    if (rem && read_all(body, rem, 2000)) return -2;
-    *len = rem;
-    return t;
+        if (read_some(length + n, 1, 2000)) goto gone;
+        r = mq_remaining_length(length, ++n, &size, &used);
+    } while (!r);
+    if (r < 0) goto gone;
+    if (size > RX_CAP) {
+        while (size) {
+            size_t part = size < RX_CAP ? size : RX_CAP;
+            if (read_some(rx, part, 2000)) goto gone;
+            size -= part;
+        }
+        return 0;
+    }
+    if (size && read_some(rx, size, 2000)) goto gone;
+    rx_len = size;
+    handle_inbound(type);
+    return type;
+gone:
+    lost = 1;
+    return -1;
+}
+
+static uint16_t new_id(void) {
+    uint16_t id = next_id++;
+    if (!next_id) next_id = 1;
+    return id;
+}
+
+static int publish(const char *topic, const char *payload, int retain) {
+    return send_bytes(tx, mq_publish_packet(tx, sizeof tx, topic, payload, strlen(payload),
+                                            0, retain, 0));
+}
+
+/* QoS 1. 0 acknowledged, 1 sent but not acknowledged, -1 not sent. Never sent twice
+ * on one connection: the broker forwards every copy, which would be a second press. */
+static int publish_acked(const char *topic, const char *payload, int retain) {
+    uint16_t id = new_id();
+    if (send_bytes(tx, mq_publish_packet(tx, sizeof tx, topic, payload, strlen(payload),
+                                         1, retain, id))) return -1;
+    uint64_t deadline = plat_now_ms() + PUBACK_MS;
+    for (;;) {
+        uint64_t now = plat_now_ms();
+        if (now >= deadline) return 1;
+        int type = receive((int)(deadline - now));
+        if (type < 0) return 1;
+        if (type && mq_is_puback((uint8_t)type, rx, rx_len, id)) return 0;
+    }
 }
 
 static int tcp_connect(const char *host, int port) {
     struct sockaddr_in a = { 0 };
-    a.sin_family = AF_INET; a.sin_port = htons((uint16_t)port);
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &a.sin_addr) != 1) return -1;
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) return -1;
-    int one = 1; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    int one = 1;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     struct timeval tv = { 3, 0 };
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-    if (connect(s, (struct sockaddr *)&a, sizeof a)) { close(s); return -1; }
+    if (connect(s, (struct sockaddr *)&a, sizeof a)) {
+        close(s);
+        return -1;
+    }
     return s;
 }
 
+/* 0 connected, -1 failed, -2 refused by the broker. */
 static int mqtt_connect(const char *user, const char *pass) {
-    char will_topic[128]; snprintf(will_topic, sizeof will_topic, "%s/status", base);
-    char cid[96]; snprintf(cid, sizeof cid, "cp4-%s", serial);
-    plen = 0;
-    putstr("MQTT"); put8(4);                       /* protocol level 3.1.1 */
-    put8(0x80 | 0x40 | 0x20 | 0x04 | 0x02);        /* user, pass, will retain, will, clean */
-    put16(KEEPALIVE);
-    putstr(cid); putstr(will_topic); putstr("offline"); putstr(user); putstr(pass);
-    if (send_packet(0x10)) return -1;
-    uint8_t b[8]; size_t n;
-    int t = read_packet(b, sizeof b, &n, 5000);
-    if (t != 0x20 || n != 2) return -1;
-    if (b[1] != 0) { logf_("CONNACK refused, code %d", b[1]); return -2; }
+    struct mq_connect c = { CP4_SLUG, user, pass, T_AWAKE, "OFF", 1, 1, KEEPALIVE_S };
+    lost = 0;
+    if (send_bytes(tx, mq_connect_packet(tx, sizeof tx, &c))) return -1;
+    if (receive(5000) != 0x20 || rx_len != 2) return -1;
+    if (rx[1]) {
+        plat_log("CONNACK refused, code %d", rx[1]);
+        return -2;
+    }
     return 0;
 }
 
-/* Incoming PUBLISH (any packet loop may receive one). */
-static void on_publish(uint8_t type, uint8_t *b, size_t n);
+/* ---------- state ---------- */
 
-/* qos 0 or 1; retained flag. A QoS1 message is sent once and we wait up to
- * PUBACK_MS for its PUBACK. It is never resent on the same connection: TCP
- * already retransmits, and the broker forwards every QoS1 copy it receives
- * (QoS1 has no duplicate removal), so a resend reached Home Assistant as a
- * second doorbell press. MQTT 3.1.1 resends only after a reconnect. */
-#define PUBACK_MS 6000
-static int publish(const char *topic, const char *payload, int qos, int retain) {
-    uint16_t id = 0;
-    plen = 0; putstr(topic);
-    if (qos) { id = next_id++; if (!next_id) next_id = 1; put16(id); }
-    for (const char *p = payload; *p; p++) put8((uint8_t)*p);
-    uint8_t flags = 0x30 | (qos ? 0x02 : 0) | (retain ? 0x01 : 0);
-    if (send_packet(flags)) return -1;
-    if (!qos) return 0;
-    uint64_t deadline = now_ms() + PUBACK_MS;
-    uint8_t b[256]; size_t n;
-    for (;;) {
-        uint64_t now = now_ms();
-        if (now >= deadline) return -1;
-        int t = read_packet(b, sizeof b, &n, (int)(deadline - now));
-        if (t < 0) return -1;                     /* timeout or connection error */
-        if ((t & 0xf0) == 0x40 && n == 2 && ((b[0] << 8) | b[1]) == id) return 0;
-        if ((t & 0xf0) == 0x30) on_publish((uint8_t)t, b, n);
+static struct cp4_state state;
+
+static struct {
+    int nas;                              /* clip upload configured */
+    int restored;                         /* the outcome kept on the SD card is settled */
+    char upload_line[64];                 /* last seen from cp4-video */
+    char kept_line[64];                   /* last written to the SD card */
+    int mem;                              /* VENDOR_MEM_* or a descriptor */
+    uint64_t next_mem_try, next_battery;
+    int32_t day_candidate;
+    uint64_t day_since;
+} telemetry = { .mem = VENDOR_MEM_NOT_YET, .day_candidate = -1 };
+
+static void sample_upload(void) {
+    char line[64];
+    if (!telemetry.nas) return;
+    if (!telemetry.restored && plat_read_line(UPLOAD_KEPT, line, sizeof line) >= 0) {
+        telemetry.restored = 1;           /* the SD card may be mounted late */
+        state_restore_upload(&state, line);
+        snprintf(telemetry.kept_line, sizeof telemetry.kept_line, "%s", line);
+        telemetry.upload_line[0] = 0;     /* what this boot reported is newer */
+    }
+    if (plat_read_line(UPLOAD_STATUS, line, sizeof line) >= 0 &&
+        strcmp(line, telemetry.upload_line)) {
+        strcpy(telemetry.upload_line, line);
+        state_set_upload(&state, line);
     }
 }
 
-static int pub_sub(const char *sub, const char *payload, int qos, int retain) {
-    char t[160]; snprintf(t, sizeof t, "%s/%s", base, sub);
-    return publish(t, payload, qos, retain);
+/* The outcome lives in tmpfs: keep a copy for the next boots. */
+static void keep_upload(void) {
+    char line[64];
+    if (!state_upload_line(line, sizeof line, &state) || !strcmp(line, telemetry.kept_line)) return;
+    telemetry.restored = 1;
+    strcpy(telemetry.kept_line, line);    /* also on failure: no write on every tick */
+    if (plat_write_line_atomic(UPLOAD_KEPT, line)) plat_log("cannot write %s", UPLOAD_KEPT);
 }
 
-/* ---------- device state ---------- */
-
-static int wake_source(void) {
-    char buf[2048] = { 0 };
-    int f = open("/proc/cmdline", O_RDONLY);
-    if (f < 0) return -1;
-    ssize_t n = read(f, buf, sizeof buf - 1); close(f);
-    if (n <= 0) return -1;
-    char *p = strstr(buf, "WAKEUP_SOURCE=");
-    return p ? atoi(p + 14) : -1;
-}
-
-static const char *reason_name(int s) {
-    switch (s) {
-    case SRC_HOME: return "home";
-    case SRC_BELL: return "doorbell";
-    case SRC_LAN: return "network";
-    case SRC_PIR: return "motion";
-    default: return "other";
+static void sample_battery(uint64_t now) {
+    int32_t polled, words[4];
+    if (state.battery != ST_NULL && now < telemetry.next_battery) return;
+    if (plat_peek32(telemetry.mem, A_BAT_TS, &polled, 1) ||
+        plat_peek32(telemetry.mem, A_BAT, words, 4)) {
+        state.battery = state.temperature = ST_NULL;
+        state.charging = state.charger_connected = TRI_NULL;
+        state.charge_state = state.power_source = NULL;
+        return;
     }
+    if (polled == -1 || polled == 0) return;
+    state_set_battery(&state, words);
+    telemetry.next_battery = now + BAT_EVERY_MS;
 }
 
-static int find_ezapp(void) {
-    DIR *d = opendir("/proc"); struct dirent *e; int pid = -1;
-    if (!d) return -1;
-    while ((e = readdir(d))) {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-        char path[64], cmd[64] = { 0 };
-        snprintf(path, sizeof path, "/proc/%s/cmdline", e->d_name);
-        int f = open(path, O_RDONLY); if (f < 0) continue;
-        ssize_t n = read(f, cmd, sizeof cmd - 1); close(f);
-        if (n > 0 && !strcmp(cmd, "/dav/ezapp")) { pid = atoi(e->d_name); break; }
+/* Reads everything the state document holds. Returns 1 once the vendor app is going
+ * to sleep; the memory values are then left as they were. */
+static int sample(uint64_t now) {
+    state.talking = plat_read_long(TALK_STATE, 0) == 1 ? TRI_ON : TRI_OFF;
+    sample_upload();
+    if (telemetry.mem == VENDOR_MEM_NOT_YET && now >= telemetry.next_mem_try) {
+        telemetry.next_mem_try = now + MEM_RETRY_MS;
+        telemetry.mem = plat_open_vendor_mem();
+        if (telemetry.mem >= 0) plat_log("telemetry on");
     }
-    closedir(d);
-    return pid;
-}
-
-/* Read-only handle on ezapp memory, only for the exact verified build. */
-static int open_ezapp_mem(void) {
-    int pid = find_ezapp();
-    if (pid <= 0) return -1;
-    char cmd[64], hash[80] = { 0 };
-    snprintf(cmd, sizeof cmd, "md5sum /proc/%d/exe", pid);
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return -1;
-    if (!fgets(hash, sizeof hash, fp)) hash[0] = 0;
-    pclose(fp);
-    if (strncmp(hash, EZAPP_MD5, 32)) { logf_("unexpected ezapp build; telemetry off"); return -2; }
-    char path[64]; snprintf(path, sizeof path, "/proc/%d/mem", pid);
-    return open(path, O_RDONLY);
-}
-
-static int peek32(int mem, uint32_t addr, int32_t *out, int count) {
-    size_t n = sizeof(int32_t) * (size_t)count;
-    return pread(mem, out, n, addr) == (ssize_t)n ? 0 : -1;
-}
-
-/* ---------- discovery ---------- */
-
-static char dev[384];
-
-static int disc(const char *component, const char *obj, const char *fields) {
-    char t[192], p[1200];
-    snprintf(t, sizeof t, "homeassistant/%s/cp4_%s/%s/config", component, serial, obj);
-    snprintf(p, sizeof p, "{\"unique_id\":\"cp4_%s_%s\",%s,%s}", serial, obj, fields, dev);
-    return publish(t, p, 1, 1);
-}
-
-static int discovery(void) {
-    char f[700];
-    int rc = 0;
-    snprintf(dev, sizeof dev,
-        "\"device\":{\"identifiers\":[\"cp4_%s\"],\"name\":\"CP4 Doorbell\","
-        "\"manufacturer\":\"EZVIZ\",\"model\":\"CS-CP4-R100\",\"serial_number\":\"%s\","
-        "\"sw_version\":\"%s\"},\"origin\":{\"name\":\"cp4-mqtt\"}", serial, serial, FW_VERSION);
-
-    snprintf(f, sizeof f, "\"name\":\"Doorbell\",\"device_class\":\"doorbell\","
-        "\"event_types\":[\"press\"],\"state_topic\":\"%s/doorbell\"", base);
-    rc |= disc("event", "doorbell", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Home button\",\"device_class\":\"button\","
-        "\"event_types\":[\"press\"],\"state_topic\":\"%s/home_button\"", base);
-    rc |= disc("event", "home_button", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Motion\",\"device_class\":\"motion\","
-        "\"state_topic\":\"%s/motion\",\"off_delay\":30", base);
-    rc |= disc("binary_sensor", "motion", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Awake\",\"device_class\":\"running\","
-        "\"entity_category\":\"diagnostic\",\"state_topic\":\"%s/status\","
-        "\"payload_on\":\"online\",\"payload_off\":\"offline\"", base);
-    rc |= disc("binary_sensor", "awake", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Wake reason\",\"entity_category\":\"diagnostic\","
-        "\"device_class\":\"enum\",\"options\":[\"home\",\"doorbell\",\"network\",\"motion\",\"other\"],"
-        "\"icon\":\"mdi:power-sleep\",\"state_topic\":\"%s/wake\","
-        "\"value_template\":\"{{ value_json.reason }}\",\"json_attributes_topic\":\"%s/wake\"", base, base);
-    rc |= disc("sensor", "wake_reason", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Network wakes today\",\"entity_category\":\"diagnostic\","
-        "\"state_class\":\"total_increasing\",\"unit_of_measurement\":\"wakes\","
-        "\"icon\":\"mdi:wifi-arrow-up-down\",\"state_topic\":\"%s/wake_count\","
-        "\"value_template\":\"{{ value_json.count }}\",\"json_attributes_topic\":\"%s/wake_count\"", base, base);
-    rc |= disc("sensor", "network_wakes", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Battery\",\"device_class\":\"battery\",\"unit_of_measurement\":\"%%\","
-        "\"state_class\":\"measurement\",\"state_topic\":\"%s/battery\","
-        "\"value_template\":\"{{ value_json.level }}\",\"json_attributes_topic\":\"%s/battery\"", base, base);
-    rc |= disc("sensor", "battery", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Temperature\",\"device_class\":\"temperature\","
-        "\"unit_of_measurement\":\"\\u00b0C\",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\","
-        "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ value_json.temp }}\"", base);
-    rc |= disc("sensor", "temperature", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Charging\",\"device_class\":\"battery_charging\","
-        "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ 'ON' if value_json.status == 'charging' else 'OFF' }}\"", base);
-    rc |= disc("binary_sensor", "charging", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Charger connected\",\"device_class\":\"plug\","
-        "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ 'ON' if value_json.source == 'usb' else 'OFF' }}\"", base);
-    rc |= disc("binary_sensor", "charger", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Power source\",\"device_class\":\"enum\","
-        "\"options\":[\"battery\",\"usb\",\"unknown\"],\"entity_category\":\"diagnostic\","
-        "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ value_json.source }}\"", base);
-    rc |= disc("sensor", "power_source", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Night mode\",\"icon\":\"mdi:weather-night\","
-        "\"state_topic\":\"%s/night\"", base);
-    rc |= disc("binary_sensor", "night_mode", f);
-
-    /* Meaningful only while Linux is up: unavailable while the camera sleeps. */
-    snprintf(f, sizeof f, "\"name\":\"Screen\",\"icon\":\"mdi:monitor\",\"state_topic\":\"%s/screen\","
-        "\"availability_topic\":\"%s/status\",\"payload_available\":\"online\",\"payload_not_available\":\"offline\"",
-        base, base);
-    rc |= disc("binary_sensor", "screen", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Wi-Fi signal\",\"icon\":\"mdi:wifi\",\"unit_of_measurement\":\"%%\","
-        "\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\",\"state_topic\":\"%s/wifi\","
-        "\"availability_topic\":\"%s/status\",\"payload_available\":\"online\",\"payload_not_available\":\"offline\"",
-        base, base);
-    rc |= disc("sensor", "wifi_signal", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Charge state\",\"device_class\":\"enum\","
-        "\"options\":[\"not_charging\",\"charging\",\"charged\",\"unknown\"],\"entity_category\":\"diagnostic\","
-        "\"state_topic\":\"%s/battery\",\"value_template\":\"{{ value_json.status }}\"", base);
-    rc |= disc("sensor", "charge_state", f);
-
-    snprintf(f, sizeof f, "\"name\":\"Talking\",\"icon\":\"mdi:account-voice\",\"state_topic\":\"%s/talking\","
-        "\"availability_topic\":\"%s/status\",\"payload_available\":\"online\",\"payload_not_available\":\"offline\"",
-        base, base);
-    rc |= disc("binary_sensor", "talking", f);
-
-    /* retain: the command is kept by the broker and read again after each boot. */
-    snprintf(f, sizeof f, "\"name\":\"Talk volume\",\"icon\":\"mdi:volume-high\",\"entity_category\":\"config\","
-        "\"min\":0,\"max\":100,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"%%\",\"retain\":true,"
-        "\"command_topic\":\"%s/talk_volume/set\",\"state_topic\":\"%s/talk_volume\"", base, base);
-    rc |= disc("number", "talk_volume", f);
-
-    /* Half duplex by voice: talk audio above this level mutes the camera microphone. */
-    snprintf(f, sizeof f, "\"name\":\"Talk voice threshold\",\"icon\":\"mdi:account-voice\",\"entity_category\":\"config\","
-        "\"min\":-70,\"max\":-20,\"step\":1,\"mode\":\"slider\",\"unit_of_measurement\":\"dBFS\",\"retain\":true,"
-        "\"command_topic\":\"%s/talk_vad/set\",\"state_topic\":\"%s/talk_vad\"", base, base);
-    rc |= disc("number", "talk_vad", f);
-
-    if (access(NAS_CONF, F_OK) == 0) {   /* clip upload by cp4-video */
-        snprintf(f, sizeof f, "\"name\":\"Clip upload\",\"device_class\":\"enum\","
-            "\"options\":[\"ok\",\"skipped\",\"unreachable\",\"refused\"],\"entity_category\":\"diagnostic\","
-            "\"icon\":\"mdi:cloud-upload\",\"state_topic\":\"%s/upload\"", base);
-        rc |= disc("sensor", "upload", f);
-        snprintf(f, sizeof f, "\"name\":\"Last clip\",\"icon\":\"mdi:filmstrip\","
-            "\"entity_category\":\"diagnostic\",\"state_topic\":\"%s/upload_clip\"", base);
-        rc |= disc("sensor", "upload_clip", f);
+    if (telemetry.mem < 0) return 0;
+    int32_t v;
+    if (!plat_peek32(telemetry.mem, A_SLEEPING, &v, 1) && v == 1) return 1;
+    sample_battery(now);
+    if (plat_uptime_s() >= 5.0) {
+        if (plat_peek32(telemetry.mem, A_DAY, &v, 1) || (v != 0 && v != 1)) {
+            state.night_mode = TRI_NULL;
+            telemetry.day_candidate = -1;
+        } else if (v != telemetry.day_candidate) {      /* two equal reads, apart */
+            telemetry.day_candidate = v;
+            telemetry.day_since = now;
+        } else if (now - telemetry.day_since >= NIGHT_SETTLE_MS) {
+            state.night_mode = v ? TRI_OFF : TRI_ON;
+        }
     }
-    return rc;
+    if (plat_peek32(telemetry.mem, A_SCREEN, &v, 1) || v < 0 || v > 2) state.screen = TRI_NULL;
+    else state.screen = v == 1 ? TRI_ON : TRI_OFF;
+    if (plat_peek32(telemetry.mem, A_WIFI, &v, 1) || v <= 0 || v > 100) state.wifi_signal = ST_NULL;
+    else state.wifi_signal = v;
+    return 0;
+}
+
+/* ---------- events ---------- */
+
+/* Presses while awake. Returns -1 if a doorbell press could not be sent: the
+ * restarted service sends it, because it is not marked as reported. */
+static int report_presses(struct ev_state *events, uint64_t now) {
+    struct ev_input in = { .bell_count = -1, .sleeping = 1, .now_s = plat_time_s(), .now_ms = now };
+    struct ev_output out;
+    int32_t v;
+    if (telemetry.mem < 0) return 0;
+    if (!plat_peek32(telemetry.mem, A_BELL_CNT, &v, 1) && v >= 0) in.bell_count = v;
+    if (!plat_peek32(telemetry.mem, A_SLEEPING, &v, 1)) in.sleeping = v != 0;
+    in.screen_ok = !plat_peek32(telemetry.mem, A_SCREEN, &in.screen, 1) &&
+                   !plat_peek32(telemetry.mem, A_SCREEN_OFF, &in.off_request, 1) &&
+                   !plat_peek32(telemetry.mem, A_RING_TIME, &in.ring_time, 1);
+    ev_step(events, &in, &out);
+    if (out.screen_changed)
+        plat_log("screen %d off-request %d sleeping %d (uptime %.1f)", (int)in.screen,
+                 (int)in.off_request, in.sleeping, plat_uptime_s());
+
+    if (out.bell_resync) {
+        plat_log("doorbell counter %d implausible: resync", (int)out.bell_base);
+        plat_write_long(BELL_SENT, out.bell_base);
+    }
+    for (int left = out.doorbell_presses - 1; left >= 0; left--) {
+        plat_log("doorbell press");
+        if (publish_acked(T_EVENT("doorbell"), EV_PRESS, 0) < 0) return -1;
+        plat_write_long(BELL_SENT, out.bell_base - left);
+    }
+    for (int i = 0; i < out.home_presses; i++) {
+        plat_log("home button");
+        publish_acked(T_EVENT("home_button"), EV_PRESS, 0);
+    }
+    return 0;
+}
+
+/* The event of whatever woke the camera, once per boot. 0 done, -1 try again on a
+ * new connection. */
+static int report_wake(int source) {
+    const char *topic = source == SRC_BELL ? T_EVENT("doorbell") :
+                        source == SRC_HOME ? T_EVENT("home_button") :
+                        source == SRC_PIR ? T_EVENT("motion") : NULL;
+    if (topic) {
+        long tries = plat_read_long(EVENT_TRIES, 0);
+        if (tries >= EVENT_MAX_TRIES) {
+            plat_log("wake event given up after %ld tries", tries);
+        } else {
+            plat_write_long(EVENT_TRIES, tries + 1);
+            if (publish_acked(topic, source == SRC_PIR ? EV_DETECTED : EV_PRESS, 0)) return -1;
+        }
+    }
+    plat_marker_create(EVENT_SENT);
+    return 0;
+}
+
+/* ---------- network wake budget ----------
+ * The Wi-Fi module ignores network wakes after 99 a day. Its counter cannot be read,
+ * so we count the network wakes that booted Linux, in our own retained topic: read
+ * it, add one, publish it back. */
+static void count_network_wake(void) {
+    if (plat_exists(COUNTED)) return;
+    counter.id = new_id();
+    counter.waiting = 1;
+    counter.suback = counter.found = 0;
+    if (send_bytes(tx, mq_subscribe_packet(tx, sizeof tx, T_WAKE_COUNT, counter.id))) return;
+    uint64_t deadline = plat_now_ms() + COUNTER_WAIT_MS;
+    int shortened = 0;
+    while (counter.waiting) {
+        uint64_t now = plat_now_ms();
+        if (counter.suback && !shortened && deadline > now + 500) {
+            deadline = now + 500;                  /* the retained value follows at once */
+            shortened = 1;
+        }
+        if (now >= deadline || receive((int)(deadline - now)) < 0) break;
+    }
+    counter.waiting = 0;
+    send_bytes(tx, mq_unsubscribe_packet(tx, sizeof tx, T_WAKE_COUNT, new_id()));
+    if (!counter.suback) {
+        plat_log("wake counter not read: left as it is");
+        return;
+    }
+    long now_s = plat_time_s();
+    long today = now_s >= 1735689600 ? now_s / 86400 : -1;    /* 2025-01-01: clock is set */
+    struct wake_count w = wake_count_next(counter.found ? &counter.stored : NULL, today);
+    char json[96];
+    if (wake_count_json(json, sizeof json, &w) < 0) return;
+    if (!publish_acked(T_WAKE_COUNT, json, 1)) plat_marker_create(COUNTED);
+    plat_log("network wakes today %ld (previous day %ld)", w.count, w.prev);
 }
 
 /* ---------- main ---------- */
 
-static void read_secret(const char *path, char *out, size_t cap) {
-    out[0] = 0;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    if (fgets(out, (int)cap, f)) out[strcspn(out, "\r\n")] = 0;
-    fclose(f);
-}
-
-static const char *charge_name(int s) {
-    switch (s) { case 0: return "not_charging"; case 1: return "charging"; case 3: return "charged"; default: return "unknown"; }
-}
-
-static const char *source_name(int t) {
-    switch (t) { case 2: return "battery"; case 3: return "usb"; default: return "unknown"; }
-}
-
-static double uptime_s(void) {
-    char b[64] = { 0 };
-    int f = open("/proc/uptime", O_RDONLY);
-    if (f < 0) return 0;
-    ssize_t n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 ? atof(b) : 0;
-}
-
-static int32_t read_int_file(const char *path, int32_t dflt) {
-    char b[32] = { 0 };
-    int f = open(path, O_RDONLY);
-    if (f < 0) return dflt;
-    ssize_t n = read(f, b, sizeof b - 1); close(f);
-    return n > 0 ? (int32_t)atol(b) : dflt;
-}
-
-static void write_int_file(const char *path, long v) {
-    char b[32]; int n = snprintf(b, sizeof b, "%ld\n", v);
-    int f = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (f < 0) return;
-    if (write(f, b, (size_t)n) != n) logf_("cannot write %s", path);
-    close(f);
-}
-
-/* ---------- talk ---------- */
-static int talk_volume = -1;                       /* -1: no command seen yet */
-static int talk_volume_published = -1;
-static int talk_vad = 1, talk_vad_published = 1;    /* 1: none yet (valid values are <= -20) */
-static char up_last[64];                           /* last published upload line */
-
-/* A retained number command: "<base>/<name>/set" -> value in [lo, hi]. */
-static int number_command(uint8_t type, uint8_t *b, size_t n, const char *name, int lo, int hi, int *out) {
-    char want[160]; snprintf(want, sizeof want, "%s/%s/set", base, name);
-    if (n < 2) return 0;
-    size_t tl = ((size_t)b[0] << 8) | b[1], pos = 2 + tl + (((type >> 1) & 3) ? 2 : 0);
-    if (pos > n || tl != strlen(want) || memcmp(b + 2, want, tl)) return 0;
-    char v[16]; size_t vl = n - pos; if (vl >= sizeof v) return 1;
-    memcpy(v, b + pos, vl); v[vl] = 0;
-    char *end; double d = strtod(v, &end);          /* HA may send "70" or "70.0" */
-    while (*end == ' ' || *end == '\r' || *end == '\n') end++;
-    if (end == v || *end || !(d >= lo && d <= hi)) return 1;   /* also rejects nan */
-    *out = (int)(d < 0 ? d - 0.5 : d + 0.5);
-    return 1;
-}
-
-static void on_publish(uint8_t type, uint8_t *b, size_t n) {
-    int v = -1;
-    if (number_command(type, b, n, "talk_volume", 0, 100, &v) && v >= 0) {
-        talk_volume = v; write_int_file(TALK_VOLUME, v);
-    }
-    v = 1;
-    if (number_command(type, b, n, "talk_vad", -70, -20, &v) && v <= -20) {
-        talk_vad = v; write_int_file(TALK_VAD, v);
-    }
-}
-
-/* ---------- network wake budget ----------
- * The Wi-Fi module ignores network wakes after 99 per day (and all day if the
- * previous day had more than 199). The module's counter cannot be read, so we
- * count network wakes that booted Linux. The count lives in our own retained
- * topic on the broker: read it once at boot, add one, publish it back. */
-static int sub_unsub(uint8_t type, const char *topic, uint16_t id) {
-    plen = 0; put16(id); putstr(topic);
-    if (type == 0x82) put8(0);                     /* SUBSCRIBE: QoS 0 */
-    return send_packet(type);
-}
-
-static uint16_t new_id(void) { uint16_t id = next_id++; if (!next_id) next_id = 1; return id; }
-
-/* 0: stored counter read; -1: none (or unreadable). */
-static int read_wake_count(const char *topic, long *day, long *count, long *prev) {
-    if (sub_unsub(0x82, topic, new_id())) return -1;
-    int got = -1; uint8_t b[512]; size_t n;
-    uint64_t deadline = now_ms() + 2000;
-    for (;;) {
-        uint64_t now = now_ms();
-        if (now >= deadline) break;
-        int t = read_packet(b, sizeof b - 1, &n, (int)(deadline - now));
-        if (t < 0) break;
-        if ((t & 0xf0) == 0x90 && deadline > now + 500) deadline = now + 500;   /* SUBACK: retained follows */
-        if ((t & 0xf0) == 0x30 && n >= 2) {
-            size_t tl = ((size_t)b[0] << 8) | b[1], pos = 2 + tl + (((t >> 1) & 3) ? 2 : 0);
-            if (pos <= n && tl == strlen(topic) && !memcmp(b + 2, topic, tl)) {
-                b[n] = 0;
-                const char *j = (const char *)b + pos, *k1 = strstr(j, "\"day\":"), *k2 = strstr(j, "\"count\":"), *k3 = strstr(j, "\"prev\":");
-                if (k1 && k2 && k3) { *day = strtol(k1 + 6, NULL, 10); *count = strtol(k2 + 8, NULL, 10); *prev = strtol(k3 + 7, NULL, 10); got = 0; }
-                break;
-            }
-            on_publish((uint8_t)t, b, n);
+static void apply_commands(uint64_t now, uint64_t default_at) {
+    for (size_t i = 0; i < CONTROLS; i++) {
+        struct control *c = &controls[i];
+        int tell = 0;
+        if (c->pending) {
+            c->pending = 0;
+            c->value = c->pending_value;
+            c->known = tell = 1;
+            plat_write_long(c->file, c->value);
+        } else if (!c->known && now >= default_at) {
+            c->value = c->fallback;
+            c->known = tell = 1;
+        }
+        if (c->republish && c->known) tell = 1;
+        c->republish = 0;
+        if (tell) {
+            char v[12];
+            snprintf(v, sizeof v, "%d", c->value);
+            publish(c->state_topic, v, 1);
         }
     }
-    sub_unsub(0xA2, topic, new_id());              /* UNSUBSCRIBE before we publish to it */
-    return got;
 }
 
-static void count_network_wake(void) {
-    if (access(COUNT_MARK, F_OK) == 0) return;     /* already counted this boot */
-    char topic[160]; snprintf(topic, sizeof topic, "%s/wake_count", base);
-    long day = -1, count = 0, prev = 0;
-    if (read_wake_count(topic, &day, &count, &prev)) { day = -1; count = 0; prev = 0; }
-    time_t t = time(NULL);
-    int clock_ok = t >= 1735689600;                /* 2025-01-01: clock is set */
-    long today = clock_ok ? (long)(t / 86400) : day;
-    if (day == today) count++;
-    else { prev = (day >= 0 && today == day + 1) ? count : 0; count = 1; }
-    char date[16] = "unknown";
-    if (clock_ok) {                                /* civil date from days (UTC), no libc time zone code */
-        long z = (long)(t / 86400) + 719468, era = z / 146097, doe = z - era * 146097;
-        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        long mp = (5 * doy + 2) / 153, d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
-        snprintf(date, sizeof date, "%04ld-%02ld-%02ld", yoe + era * 400 + (m <= 2), m, d);
-    }
-    char p[256];
-    snprintf(p, sizeof p, "{\"day\":%ld,\"count\":%ld,\"prev\":%ld,\"date_utc\":\"%s\",\"limit\":%d,"
-        "\"remaining\":%ld,\"blocked_today\":%s}", today, count, prev, date, WAKE_LIMIT,
-        count >= WAKE_LIMIT ? 0 : WAKE_LIMIT - count, prev > 199 ? "true" : "false");
-    if (!pub_sub("wake_count", p, 1, 1)) write_int_file(COUNT_MARK, count);
-    logf_("network wakes today %ld (previous day %ld)", count, prev);
+static void log_first_state(uint64_t after_ms) {
+    char missing[48] = "";
+    if (state.battery == ST_NULL) strcat(missing, " battery");
+    if (state.night_mode == TRI_NULL) strcat(missing, " night_mode");
+    if (state.screen == TRI_NULL) strcat(missing, " screen");
+    if (state.wifi_signal == ST_NULL) strcat(missing, " wifi_signal");
+    plat_log("first state after %llu ms, missing:%s", (unsigned long long)after_ms,
+             missing[0] ? missing : " none");
+}
+
+static int publish_state(struct cp4_state *sent, uint64_t *sent_ms) {
+    char document[512];
+    if (state_build(document, sizeof document, &state) < 0) return -1;
+    if (publish(T_STATE, document, 0)) return -1;
+    *sent = state;
+    *sent_ms = plat_now_ms();
+    return 0;
 }
 
 int main(int argc, char **argv) {
-    if (argc != 6) { fprintf(stderr, "usage: %s HOST PORT USER PASSFILE SERIAL\n", argv[0]); return 2; }
-    signal(SIGPIPE, SIG_IGN);
-    char pass[128]; read_secret(argv[4], pass, sizeof pass);
-    if (!pass[0]) { logf_("no password in %s", argv[4]); return 2; }
-    /* The kernel hostname is unset on this camera; the serial names the device. */
-    if (!argv[5][0] || strlen(argv[5]) >= sizeof serial ||
-        strspn(argv[5], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(argv[5])) {
-        logf_("bad serial"); return 2;
+    if (argc != 6) {
+        fprintf(stderr, "usage: %s HOST PORT USER PASSFILE SERIAL\n", argv[0]);
+        return 2;
     }
-    strcpy(serial, argv[5]);
-    snprintf(base, sizeof base, "cp4/%s", serial);
-    int src = wake_source();
-    logf_("wake source %d (%s)", src, reason_name(src));
+    signal(SIGPIPE, SIG_IGN);
 
-    /* Wi-Fi comes up a few seconds into boot: retry for up to 30 s. */
+    char pass[128] = "";
+    FILE *f = fopen(argv[4], "r");
+    if (f) {
+        if (fgets(pass, sizeof pass, f)) pass[strcspn(pass, "\r\n")] = 0;
+        fclose(f);
+    }
+    if (!pass[0]) {
+        plat_log("no password in %s", argv[4]);
+        return 2;
+    }
+    /* The kernel hostname is unset on this camera; the serial names the unit. */
+    const char *serial = argv[5];
+    if (!serial[0] || strlen(serial) >= 64 || strspn(serial,
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(serial)) {
+        plat_log("bad serial");
+        return 2;
+    }
+
+    int source = plat_wake_source();
+    plat_log("wake source %d (%s)", source, wake_reason_name(source));
+    state_init(&state, wake_reason_name(source));
+    telemetry.nas = plat_exists(NAS_CONF);
+
+    /* Telemetry is read between the tries, so that it is there early. */
     int rc = -1;
-    for (int i = 0; i < 60; i++) {
+    for (int i = 0; i < CONNECT_TRIES; i++) {
         sock = tcp_connect(argv[1], atoi(argv[2]));
         if (sock >= 0) {
             rc = mqtt_connect(argv[3], pass);
-            if (rc == 0) break;
-            close(sock); sock = -1;
-            if (rc == -2) return 1;               /* auth refused: do not hammer */
+            if (!rc) break;
+            close(sock);
+            sock = -1;
+            if (rc == -2) return 1;               /* refused: do not hammer */
         }
-        usleep(500000);
+        sample(plat_now_ms());
+        usleep(CONNECT_RETRY_MS * 1000);
     }
-    if (rc) { logf_("broker unreachable"); return 1; }
+    if (rc) {
+        plat_log("broker unreachable");
+        return 1;
+    }
+    uint64_t connected_at = plat_now_ms();
 
-    /* The event first when the button woke us: it is what the user waits for.
-     * Discovery is retained, so HA already knows the entity after first boot. */
-    int first_run = access(EVENT_MARK, F_OK) != 0;   /* first start in this boot */
+    /* The event first: it is what the user waits for. Discovery is retained, so
+     * Home Assistant knows the entity from the first boot on. */
+    int first_run = !plat_exists(EVENT_SENT);
     if (!first_run) {
-        logf_("restart: wake event already sent this boot");
-    } else {
-        int sent = 0;                     /* 0 = acknowledged (QoS 1) or nothing to send */
-        if (src == SRC_BELL) sent = pub_sub("doorbell", "{\"event_type\":\"press\"}", 1, 0);
-        if (src == SRC_HOME) sent = pub_sub("home_button", "{\"event_type\":\"press\"}", 1, 0);
-        if (src == SRC_PIR) sent = pub_sub("motion", "ON", 1, 0);
-        if (sent == 0) {
-            int f = open(EVENT_MARK, O_WRONLY | O_CREAT, 0600);
-            if (f >= 0) close(f);
-        }
+        plat_log("restart: wake event already handled this boot");
+    } else if (report_wake(source)) {
+        plat_log("wake event not acknowledged");
+        return 1;
     }
-    if (discovery()) logf_("discovery publish failed");
-    pub_sub("status", "online", 1, 1);
-    char p[256];
-    snprintf(p, sizeof p, "{\"source\":%d,\"reason\":\"%s\",\"time\":%ld}", src, reason_name(src), (long)time(NULL));
-    pub_sub("wake", p, 1, 1);
-    if (src == SRC_LAN) count_network_wake();
-    pub_sub("talking", read_int_file(TALK_STATE, 0) == 1 ? "ON" : "OFF", 1, 1);
-    int last_talking = read_int_file(TALK_STATE, 0) == 1;
-    {   /* the retained volume command arrives right after SUBACK */
-        char t[160]; snprintf(t, sizeof t, "%s/talk_volume/set", base);
-        if (sub_unsub(0x82, t, new_id())) logf_("talk volume subscribe failed");
-        snprintf(t, sizeof t, "%s/talk_vad/set", base);
-        if (sub_unsub(0x82, t, new_id())) logf_("talk threshold subscribe failed");
+
+    static char discovery[PKT_CAP];
+    if (discovery_build(discovery, sizeof discovery, serial, telemetry.nas) < 0 ||
+        publish(T_DISCOVERY, discovery, 1)) {
+        plat_log("discovery publish failed");
+        return 1;
     }
-    uint64_t volume_default_at = now_ms() + 3000;
-    logf_("published; watching");
+    uint64_t discovery_at = plat_now_ms();
 
-    int mem = -1;                       /* -1 not yet, -2 disabled */
-    /* ezapp's counter starts at 0 each boot and does not include a press that
-     * woke the camera, so 0 is the right base even for presses made before we
-     * could read it. After a restart, continue from what was already sent. */
-    int32_t bell_base = read_int_file(BELL_MARK, 0);
-    int32_t last_bat[4] = { -1, -1, -1, -1 };
-    uint64_t next_bat = 0, bat_published = 0, next_mem_try = 0, next_state = 0, wifi_published = 0;
-    int32_t last_icr = -1, last_wifi = -1;
-    int last_screen = -1;
-    /* Home button while awake: no counter exists, so it is inferred from the
-     * screen. (B) off-request rising while the screen is on = press that turns
-     * it off. (A) screen 0/2 -> 1 not caused by a ring = press that turns it on;
-     * the first screen-on after a button wake is the boot GUI, not a press. */
-    int32_t prev_scr = -1, prev_off = -1, icr_seen = -1;
-    int boot_skip = (src == SRC_HOME || src == SRC_BELL), bell_changed = 0;
-    uint64_t home_due = 0; int home_pending = 0;
-    uint8_t b[512]; size_t n;
+    for (size_t i = 0; i < CONTROLS; i++)
+        send_bytes(tx, mq_subscribe_packet(tx, sizeof tx, controls[i].set_topic, new_id()));
+    uint64_t default_at = plat_now_ms() + COMMAND_DEFAULT_MS;
+    if (source == SRC_LAN) count_network_wake();
 
-    for (;;) {
-        int r = read_packet(b, sizeof b, &n, TICK_MS);
-        if (r == -2) break;                      /* broker closed the session */
-        if (r >= 0 && (r & 0xf0) == 0x30) on_publish((uint8_t)r, b, n);
-        uint64_t now = now_ms();
+    struct ev_state events;
+    ev_init(&events, source, first_run, (int32_t)plat_read_long(BELL_SENT, 0));
+    struct cp4_state sent = state;
+    uint64_t sent_ms = 0;
+    int first_sent = 0, asleep = 0;
 
-        if (talk_volume < 0 && now >= volume_default_at) talk_volume = TALK_VOLUME_DEFAULT;
-        if (talk_volume >= 0 && talk_volume != talk_volume_published) {
-            char v[8]; snprintf(v, sizeof v, "%d", talk_volume);
-            if (!pub_sub("talk_volume", v, 1, 1)) talk_volume_published = talk_volume;
-        }
-        if (talk_vad > 0 && now >= volume_default_at) talk_vad = TALK_VAD_DEFAULT;
-        if (talk_vad <= 0 && talk_vad != talk_vad_published) {
-            char v[8]; snprintf(v, sizeof v, "%d", talk_vad);
-            if (!pub_sub("talk_vad", v, 1, 1)) talk_vad_published = talk_vad;
-        }
-        int talking = read_int_file(TALK_STATE, 0) == 1;
-        if (talking != last_talking && !pub_sub("talking", talking ? "ON" : "OFF", 1, 1)) last_talking = talking;
-        {   /* clip upload outcome, retained: "ok 2026-12-18/075150.ts" -> upload, upload_clip */
-            char u[64] = { 0 }; int f = open(UPLOAD, O_RDONLY);
-            if (f >= 0) {
-                ssize_t k = read(f, u, sizeof u - 1); close(f);
-                if (k > 0 && u[k - 1] == '\n' && strcmp(u, up_last)) {
-                    char *clip = strchr(u, ' '); u[k - 1] = 0;
-                    if (clip) *clip++ = 0;
-                    if ((!clip || strcmp(u, "ok") || !pub_sub("upload_clip", clip, 1, 1)) && !pub_sub("upload", u, 1, 1))
-                        { u[k - 1] = '\n'; if (clip) clip[-1] = ' '; memcpy(up_last, u, sizeof up_last); }
-                }
+    while (receive(TICK_MS) >= 0) {
+        uint64_t now = plat_now_ms();
+        apply_commands(now, default_at);
+        if (report_presses(&events, now)) break;
+
+        int sleeping = sample(now);
+        keep_upload();
+        if (!asleep && sleeping) {
+            asleep = 1;
+            state_clear_live(&state);
+            if (!first_sent) log_first_state(now - connected_at);
+            publish_state(&sent, &sent_ms);
+            publish(T_AWAKE, "OFF", 1);
+            plat_log("going to sleep");
+        } else if (!asleep && !first_sent) {
+            int settled = now - discovery_at >= DISCOVERY_SETTLE_MS;
+            if (now - connected_at >= FIRST_STATE_DEADLINE_MS ||
+                (settled && (state_ready(&state) || telemetry.mem == VENDOR_MEM_OTHER_BUILD))) {
+                log_first_state(now - connected_at);
+                if (!publish_state(&sent, &sent_ms) && !publish(T_AWAKE, "ON", 1)) first_sent = 1;
             }
+        } else if (!asleep && state_due(&state, &sent, now, sent_ms)) {
+            publish_state(&sent, &sent_ms);
         }
 
-        if (mem == -1 && now >= next_mem_try) {  /* ezapp may still be starting */
-            int m = open_ezapp_mem();
-            if (m >= 0) { mem = m; logf_("telemetry on"); }
-            else if (m == -2) mem = -2;
-            else next_mem_try = now + 1000;
-        }
-        if (mem >= 0) {
-            int32_t cnt;
-            if (!peek32(mem, A_BELL_CNT, &cnt, 1) && cnt >= 0) {
-                if (cnt < bell_base || cnt - bell_base > 10) {   /* implausible: resync, send nothing */
-                    logf_("doorbell counter %d, base %d: resync", (int)cnt, (int)bell_base);
-                    bell_base = cnt; write_int_file(BELL_MARK, cnt);
-                } else if (cnt > bell_base) {
-                    bell_changed = 1;
-                    for (int32_t k = bell_base; k < cnt; k++) {
-                        logf_("doorbell press");
-                        pub_sub("doorbell", "{\"event_type\":\"press\"}", 1, 0);
-                    }
-                    bell_base = cnt; write_int_file(BELL_MARK, cnt);
-                }
-            }
-            int32_t sc, off, lr, zz = 1;
-            if (peek32(mem, A_SLEEPING, &zz, 1)) zz = 1;          /* unreadable: assume sleeping */
-            if (zz) { home_due = 0; home_pending = 0; }
-            if (!peek32(mem, A_SCREEN, &sc, 1) && !peek32(mem, A_SCREEN_OFF, &off, 1) &&
-                !peek32(mem, A_RING_TIME, &lr, 1)) {
-                if (sc != prev_scr || off != prev_off)
-                    logf_("screen %d off-request %d sleeping %d (uptime %.1f)", (int)sc, (int)off, (int)zz, uptime_s());
-                if (prev_scr >= 0 && (prev_scr == 0 || prev_scr == 2) && sc == 1) {
-                    long age = (long)time(NULL) - (long)lr;
-                    int ring = bell_changed || (lr > 0 && age >= -3 && age <= 3);
-                    if (boot_skip) boot_skip = 0;
-                    else if (!ring && !zz) {
-                        if (!home_pending) home_due = now + 600;   /* one more poll: sleep check */
-                        home_pending++;
-                    }
-                } else if (prev_scr < 0 && (sc == 1 || sc == 2)) {
-                    /* First look at the screen. A PIR or network wake does not turn
-                     * it on, so a screen already on (or on and off again) means a
-                     * press before telemetry started: a ring or the home button. */
-                    long age = (long)time(NULL) - (long)lr;
-                    int ring = bell_changed || bell_base > 0 || (lr > 0 && age >= -30 && age <= 3);
-                    if (first_run && !boot_skip && !ring && !zz) {
-                        logf_("home button before telemetry (screen %d)", (int)sc);
-                        if (!home_pending) home_due = now + 600;
-                        home_pending++;
-                    }
-                    boot_skip = 0;
-                }
-                /* The screen may already be off by the next poll. */
-                if (prev_off == 0 && off == 1 && prev_scr == 1 && !zz) {
-                    logf_("home button (screen off)");
-                    pub_sub("home_button", "{\"event_type\":\"press\"}", 1, 0);
-                }
-                prev_scr = sc; prev_off = off;
-            }
-            bell_changed = 0;
-            if (home_due && now >= home_due) {
-                home_due = 0;
-                for (; home_pending > 0; home_pending--) if (!zz) {
-                    logf_("home button (screen on)");
-                    pub_sub("home_button", "{\"event_type\":\"press\"}", 1, 0);
-                }
-            }
-            if (now >= next_bat) {
-                next_bat = now + BAT_EVERY_MS;
-                int32_t ts, bat[4];
-                if (!peek32(mem, A_BAT_TS, &ts, 1) && ts != -1 && ts != 0 &&
-                    !peek32(mem, A_BAT, bat, 4) && bat[0] >= 0 && bat[0] <= 100) {
-                    if (memcmp(bat, last_bat, sizeof bat) || now - bat_published >= BAT_REPUBLISH_MS) {
-                        snprintf(p, sizeof p,
-                            "{\"level\":%d,\"status\":\"%s\",\"source\":\"%s\",\"status_code\":%d,\"source_code\":%d,"
-                            "\"temp\":%d,\"updated\":%ld}",
-                            (int)bat[0], charge_name(bat[1]), source_name(bat[2]), (int)bat[1], (int)bat[2], (int)bat[3], (long)ts);
-                        if (!pub_sub("battery", p, 1, 1)) { memcpy(last_bat, bat, sizeof bat); bat_published = now; }
-                    }
-                }
-            }
-        }
-        if (mem >= 0 && now >= next_state) {
-            next_state = now + STATE_EVERY_MS;
-            int32_t v;
-            /* Publish day/night only once two reads agree: right after boot the
-             * IR-cut value briefly reads "day" before the first measurement. */
-            if (uptime_s() >= 5.0 && !peek32(mem, A_ICR, &v, 1) && (v == 0 || v == 1)) {
-                if (v == icr_seen && v != last_icr && !pub_sub("night", v ? "OFF" : "ON", 1, 1)) last_icr = v;
-                icr_seen = v;
-            }
-            if (!peek32(mem, A_SCREEN, &v, 1) && v >= 0 && v <= 2) {
-                int on = v == 1;
-                if (on != last_screen && !pub_sub("screen", on ? "ON" : "OFF", 1, 1)) last_screen = on;
-            }
-            if (!peek32(mem, A_WIFI, &v, 1) && v > 0 && v <= 100 &&
-                v != last_wifi && now - wifi_published >= 10000) {
-                char w[16]; snprintf(w, sizeof w, "%d", (int)v);
-                if (!pub_sub("wifi", w, 1, 1)) { last_wifi = v; wifi_published = now; }
-            }
-        }
-        if (now - last_tx >= KEEPALIVE * 1000 / 2) {
-            plen = 0;
-            if (send_packet(0xC0)) break;        /* PINGREQ */
-        }
+        if (now - last_tx >= KEEPALIVE_S * 1000 / 2)
+            send_bytes(tx, mq_pingreq_packet(tx, sizeof tx));
+        if (lost) break;
     }
-    logf_("connection lost");
+    plat_log("connection lost");
     return 1;
 }
