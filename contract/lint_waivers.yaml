@@ -1,0 +1,12 @@
+# Rules of ha-device-kit's docs/RULES.md this device deliberately differs from. The
+# shorter exp_aft of the live values and the two entities without one (retained
+# topics) are not findings: expected.yaml states them per entity.
+waivers:
+  - rule: "8.1"
+    contains: "'rssi'"
+    reason: >
+      The Wi-Fi radio is a separate module: Linux has no dBm figure, only the vendor's
+      0-100 value, which wifi_signal reports.
+  - rule: "8.1"
+    contains: "'restart_reason'"
+    reason: Every wake is a cold boot, so wake_reason is the restart reason.

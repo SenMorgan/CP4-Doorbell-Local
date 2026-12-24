@@ -1,0 +1,147 @@
+# What Home Assistant must make of discovery.json. Schema: docs/INTERFACES.md of ha-device-kit.
+# discovery*.json are written by "make golden".
+kit_contract: 1
+device_class: E
+slug: cp4-doorbell
+device_id: cp4_doorbell
+expire_after: 604800   # sampled once per wake; the entries below say where it differs
+device: {name: CP4 Doorbell, manufacturer: EZVIZ, model: CS-CP4-R100}
+# The entity id of v4, which Home Assistant made from the name "Wi-Fi signal".
+migrated_object_ids: {wifi_signal: cp4_doorbell_wi_fi_signal}
+removed: []
+entities:
+  binary_sensor.cp4_doorbell_awake:
+    {key: awake, device_class: running, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Awake, expire_after: none}
+  sensor.cp4_doorbell_wake_reason:
+    {key: wake_reason, device_class: enum, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Wake reason}
+  sensor.cp4_doorbell_network_wakes_today:
+    {key: network_wakes_today, device_class: null, unit: wakes, state_class: total_increasing, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Network wakes today, expire_after: none}
+  sensor.cp4_doorbell_battery:
+    {key: battery, device_class: battery, unit: "%", state_class: measurement, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Battery}
+  sensor.cp4_doorbell_temperature:
+    {key: temperature, device_class: temperature, unit: "°C", state_class: measurement, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Temperature}
+  binary_sensor.cp4_doorbell_charging:
+    {key: charging, device_class: battery_charging, unit: null, state_class: null, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Charging}
+  binary_sensor.cp4_doorbell_charger_connected:
+    {key: charger_connected, device_class: plug, unit: null, state_class: null, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Charger connected}
+  sensor.cp4_doorbell_power_source:
+    {key: power_source, device_class: enum, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Power source}
+  sensor.cp4_doorbell_charge_state:
+    {key: charge_state, device_class: enum, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Charge state}
+  binary_sensor.cp4_doorbell_night_mode:
+    {key: night_mode, device_class: null, unit: null, state_class: null, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Night mode}
+  binary_sensor.cp4_doorbell_screen:
+    {key: screen, device_class: null, unit: null, state_class: null, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Screen, expire_after: 90}
+  sensor.cp4_doorbell_wi_fi_signal:
+    {key: wifi_signal, device_class: null, unit: "%", state_class: measurement, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Wi-Fi signal, expire_after: 90}
+  binary_sensor.cp4_doorbell_talking:
+    {key: talking, device_class: null, unit: null, state_class: null, category: null,
+     enabled: true, friendly_name: CP4 Doorbell Talking, expire_after: 90}
+  sensor.cp4_doorbell_clip_upload:
+    {key: clip_upload, device_class: enum, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Clip upload}
+  sensor.cp4_doorbell_last_clip:
+    {key: last_clip, device_class: null, unit: null, state_class: null, category: diagnostic,
+     enabled: true, friendly_name: CP4 Doorbell Last clip}
+state_samples:   # complete state documents; the first one is also used for the null test
+  - payload: '{"wake_reason":"motion","battery":87,"temperature":21,"charging":"OFF","charger_connected":"OFF","power_source":"battery","charge_state":"not_charging","night_mode":"OFF","screen":"OFF","wifi_signal":72,"talking":"OFF","clip_upload":"ok","last_clip":"2026-12-18/075150.ts"}'
+    expect:
+      sensor.cp4_doorbell_wake_reason: "motion"
+      sensor.cp4_doorbell_battery: "87"
+      sensor.cp4_doorbell_temperature: "21"
+      binary_sensor.cp4_doorbell_charging: "off"
+      binary_sensor.cp4_doorbell_charger_connected: "off"
+      sensor.cp4_doorbell_power_source: "battery"
+      sensor.cp4_doorbell_charge_state: "not_charging"
+      binary_sensor.cp4_doorbell_night_mode: "off"
+      binary_sensor.cp4_doorbell_screen: "off"
+      sensor.cp4_doorbell_wi_fi_signal: "72"
+      binary_sensor.cp4_doorbell_talking: "off"
+      sensor.cp4_doorbell_clip_upload: "ok"
+      sensor.cp4_doorbell_last_clip: "2026-12-18/075150.ts"
+  - payload: '{"wake_reason":"doorbell","battery":100,"temperature":21,"charging":"ON","charger_connected":"ON","power_source":"usb","charge_state":"charging","night_mode":"ON","screen":"ON","wifi_signal":72,"talking":"ON","clip_upload":"ok","last_clip":"2026-12-18/075150.ts"}'
+    expect:
+      sensor.cp4_doorbell_wake_reason: "doorbell"
+      sensor.cp4_doorbell_battery: "100"
+      sensor.cp4_doorbell_temperature: "21"
+      binary_sensor.cp4_doorbell_charging: "on"
+      binary_sensor.cp4_doorbell_charger_connected: "on"
+      sensor.cp4_doorbell_power_source: "usb"
+      sensor.cp4_doorbell_charge_state: "charging"
+      binary_sensor.cp4_doorbell_night_mode: "on"
+      binary_sensor.cp4_doorbell_screen: "on"
+      sensor.cp4_doorbell_wi_fi_signal: "72"
+      binary_sensor.cp4_doorbell_talking: "on"
+      sensor.cp4_doorbell_clip_upload: "ok"
+      sensor.cp4_doorbell_last_clip: "2026-12-18/075150.ts"
+  - payload: '{"wake_reason":"network","battery":null,"temperature":null,"charging":null,"charger_connected":null,"power_source":null,"charge_state":null,"night_mode":null,"screen":null,"wifi_signal":null,"talking":"OFF","clip_upload":null,"last_clip":null}'
+    expect:
+      sensor.cp4_doorbell_wake_reason: "network"
+      sensor.cp4_doorbell_battery: "unknown"
+      sensor.cp4_doorbell_temperature: "unknown"
+      binary_sensor.cp4_doorbell_charging: "unknown"
+      binary_sensor.cp4_doorbell_charger_connected: "unknown"
+      sensor.cp4_doorbell_power_source: "unknown"
+      sensor.cp4_doorbell_charge_state: "unknown"
+      binary_sensor.cp4_doorbell_night_mode: "unknown"
+      binary_sensor.cp4_doorbell_screen: "unknown"
+      sensor.cp4_doorbell_wi_fi_signal: "unknown"
+      binary_sensor.cp4_doorbell_talking: "off"
+      sensor.cp4_doorbell_clip_upload: "unknown"
+      sensor.cp4_doorbell_last_clip: "unknown"
+  - topic: cp4-doorbell/awake/state
+    payload: 'ON'
+    expect:
+      binary_sensor.cp4_doorbell_awake: "on"
+  - topic: cp4-doorbell/network_wakes_today/state
+    payload: '{"day":20811,"count":6,"prev":2}'
+    expect:
+      sensor.cp4_doorbell_network_wakes_today: "6"
+  - payload: '{"wake_reason":"motion","battery":87,"temperature":21,"charging":"OFF","charger_connected":"OFF","power_source":"battery","charge_state":"not_charging","night_mode":"OFF","screen":"OFF","wifi_signal":72,"talking":"OFF","clip_upload":"ok","last_clip":"2026-12-18/075150.ts"}'
+    expect:
+      sensor.cp4_doorbell_wake_reason: "motion"
+      sensor.cp4_doorbell_battery: "87"
+      sensor.cp4_doorbell_temperature: "21"
+      binary_sensor.cp4_doorbell_charging: "off"
+      binary_sensor.cp4_doorbell_charger_connected: "off"
+      sensor.cp4_doorbell_power_source: "battery"
+      sensor.cp4_doorbell_charge_state: "not_charging"
+      binary_sensor.cp4_doorbell_night_mode: "off"
+      binary_sensor.cp4_doorbell_screen: "off"
+      sensor.cp4_doorbell_wi_fi_signal: "72"
+      binary_sensor.cp4_doorbell_talking: "off"
+      sensor.cp4_doorbell_clip_upload: "ok"
+      sensor.cp4_doorbell_last_clip: "2026-12-18/075150.ts"
+controls:
+  number.cp4_doorbell_talk_volume:
+    key: talk_volume
+    friendly_name: CP4 Doorbell Talk volume
+    states: [{payload: "75", expect: "75", retained: true}]
+    commands: [{service: number.set_value, data: {value: 80}, expect_payload: "80"}]
+  number.cp4_doorbell_talk_voice_threshold:
+    key: talk_voice_threshold
+    friendly_name: CP4 Doorbell Talk voice threshold
+    states: [{payload: "-42", expect: "-42.0", retained: true}]   # HA reads negatives as float
+    commands: [{service: number.set_value, data: {value: -50}, expect_payload: "-50"}]
+events:
+  event.cp4_doorbell_doorbell:
+    key: doorbell
+    samples: [{payload: '{"event_type":"press"}', expect_event_type: press}]
+  event.cp4_doorbell_home_button:
+    key: home_button
+    samples: [{payload: '{"event_type":"press"}', expect_event_type: press}]
+  event.cp4_doorbell_motion:
+    key: motion
+    samples: [{payload: '{"event_type":"detected"}', expect_event_type: detected}]
