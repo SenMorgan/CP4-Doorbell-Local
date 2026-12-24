@@ -15,8 +15,11 @@ SCENARIO = -DCP4_HOST_TEST -DTICK_MS=20 -DPUBACK_MS=400 -DFIRST_STATE_DEADLINE_M
 	-DCOMMAND_DEFAULT_MS=150 -DDISCOVERY_SETTLE_MS=50 -DCONNECT_TRIES=3 -DCONNECT_RETRY_MS=20 \
 	-DMEM_RETRY_MS=40 -DBAT_EVERY_MS=100 -DVENDOR_MD5='"$(FAKE_MD5)"'
 
-.PHONY: test unit scenario golden clean
-test: unit scenario
+.PHONY: test unit scenario env golden clean
+test: unit scenario env
+
+env:
+	bash tests/test_check_env.sh
 
 scenario: $(BUILD)/cp4-mqtt
 	python3 -B -m unittest discover -s tests/scenario
