@@ -58,6 +58,15 @@ class Awake(ScenarioTest):
         self.camera.set_word(BELL_COUNT, 1)
         self.broker.wait_publish(DOORBELL)
 
+    def test_sleep_before_the_telemetry_keeps_the_last_values(self):
+        self.make_camera(4)
+        self.camera.ready()
+        self.camera.set_word(SLEEPING, 1)
+        self.make_broker()
+        self.start()
+        self.wait_awake("OFF")
+        self.assertEqual(["wake_reason", "screen", "wifi_signal", "talking"], list(self.states()[0]))
+
     def test_restart_while_going_to_sleep_stays_off(self):
         self.make_camera(4)
         self.camera.ready()

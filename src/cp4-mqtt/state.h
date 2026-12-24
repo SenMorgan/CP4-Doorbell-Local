@@ -21,6 +21,7 @@ struct cp4_state {
     int charging, charger_connected, night_mode, screen, talking;   /* enum tri */
     const char *power_source, *charge_state;             /* NULL = null */
     char clip_upload[16], last_clip[32];                 /* "" = null */
+    int unsupported;        /* nothing will ever be read: send every key, as null */
 };
 
 /* Everything null, except the wake reason and talking (off). */
@@ -41,7 +42,8 @@ void state_clear_live(struct cp4_state *s);
 int state_ready(const struct cp4_state *s);
 int state_due(const struct cp4_state *now, const struct cp4_state *sent,
               uint64_t now_ms, uint64_t sent_ms);
-/* Returns the length, or -1 if it does not fit. */
+/* The keys that outlive a boot in Home Assistant are left out while they are null,
+ * unless "unsupported" is set. Returns the length, or -1 if it does not fit. */
 int state_build(char *out, size_t cap, const struct cp4_state *s);
 
 #endif

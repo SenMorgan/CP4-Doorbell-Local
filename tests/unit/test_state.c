@@ -30,9 +30,23 @@ static void test_full_document(void) {
               "\"clip_upload\":\"ok\",\"last_clip\":\"2026-12-18/075150.ts\"}", build(&s));
 }
 
+/* Not read yet: left out, so that Home Assistant keeps the last value. */
+static void test_unread_document(void) {
+    struct cp4_state s;
+    state_init(&s, "network");
+    CHECK_STR("{\"wake_reason\":\"network\",\"screen\":null,\"wifi_signal\":null,"
+              "\"talking\":\"OFF\"}", build(&s));
+    state_set_battery(&s, ON_BATTERY);
+    CHECK(strstr(build(&s), "\"battery\":87,\"temperature\":21,\"charging\":\"OFF\"") != NULL);
+    CHECK(strstr(build(&s), "night_mode") == NULL);
+    CHECK(strstr(build(&s), "clip_upload") == NULL);
+}
+
+/* Another build of the vendor app: nothing will ever be read, say so. */
 static void test_all_null_document(void) {
     struct cp4_state s;
     state_init(&s, "network");
+    s.unsupported = 1;
     CHECK_STR("{\"wake_reason\":\"network\",\"battery\":null,\"temperature\":null,\"charging\":null,"
               "\"charger_connected\":null,\"power_source\":null,\"charge_state\":null,"
               "\"night_mode\":null,\"screen\":null,\"wifi_signal\":null,\"talking\":\"OFF\","
@@ -159,6 +173,7 @@ static void test_wake_reason_name(void) {
 
 int main(void) {
     RUN(test_full_document);
+    RUN(test_unread_document);
     RUN(test_all_null_document);
     RUN(test_battery_mapping);
     RUN(test_upload_line);

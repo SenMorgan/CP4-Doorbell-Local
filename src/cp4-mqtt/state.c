@@ -126,18 +126,21 @@ static void add_tri(struct writer *w, const char *key, int v) {
 int state_build(char *out, size_t cap, const struct cp4_state *s) {
     struct writer w = { out, cap, 0, cap == 0 };
     add(&w, "{\"wake_reason\":\"%s\"", s->wake_reason);
-    add_number(&w, "battery", s->battery);
-    add_number(&w, "temperature", s->temperature);
-    add_tri(&w, "charging", s->charging);
-    add_tri(&w, "charger_connected", s->charger_connected);
-    add_text(&w, "power_source", s->power_source);
-    add_text(&w, "charge_state", s->charge_state);
-    add_tri(&w, "night_mode", s->night_mode);
+    int all = s->unsupported;
+    if (all || s->battery != ST_NULL) {
+        add_number(&w, "battery", s->battery);
+        add_number(&w, "temperature", s->temperature);
+        add_tri(&w, "charging", s->charging);
+        add_tri(&w, "charger_connected", s->charger_connected);
+        add_text(&w, "power_source", s->power_source);
+        add_text(&w, "charge_state", s->charge_state);
+    }
+    if (all || s->night_mode != TRI_NULL) add_tri(&w, "night_mode", s->night_mode);
     add_tri(&w, "screen", s->screen);
     add_number(&w, "wifi_signal", s->wifi_signal);
     add_tri(&w, "talking", s->talking);
-    add_text(&w, "clip_upload", s->clip_upload);
-    add_text(&w, "last_clip", s->last_clip);
+    if (all || s->clip_upload[0]) add_text(&w, "clip_upload", s->clip_upload);
+    if (all || s->last_clip[0]) add_text(&w, "last_clip", s->last_clip);
     add(&w, "}");
     return w.full ? -1 : (int)w.len;
 }

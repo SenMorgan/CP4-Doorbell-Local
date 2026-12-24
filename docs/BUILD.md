@@ -104,7 +104,10 @@ tools/build.sh
 5. inserts the `firmware/` blocks into `initrun.sh`;
 6. packs `custom.dav` and verifies it with `dav.py verify --roundtrip`.
 
-Check the reported `partition_free`: app0 is only 6 MiB.
+app0 is only 6 MiB. The image is padded to 4 KiB blocks and the build fails if it
+does not fit, so the criterion is: the build ends without an error,
+`partition_free` is reported (3968 for an image near the limit) and `problems` is
+empty. The room left before the next block is much smaller than `partition_free`.
 
 `tools/build.sh bin` only compiles the two binaries, with the default identity.
 
@@ -118,7 +121,32 @@ docker build -t hakit-contract:1.0.0 <ha-device-kit>/contract
 docker run --rm -v "${PWD}:/work" -w /work hakit-contract:1.0.0 pytest contract -q
 ```
 
-## 4. Flash
+## 4. Before the SD card
+
+All without the camera. Unpack the app partition of `custom.dav` with cp4re for 3.
+
+- [ ] 1. Build log: no error, `trailer_ok` true, `problems` empty,
+  `dav.py verify --roundtrip` passes, trailer version as set and higher than the
+  running one.
+- [ ] 2. `$OUT/bin` holds the same binaries (MD5) as a `tools/build.sh bin` of the
+  commit you mean to flash (without `CP4_INSTANCE`), and `cp4-video` is the one you
+  expect.
+- [ ] 3. Against the app of the running image (`diff -rq`, and file modes): only the
+  intended files differ. From v4: `cp4-mqtt`, `cp4/mqtt.pass` and the login argument
+  in `initrun.sh`. `cmp` the packed `cp4/mqtt.pass` with your password file, without
+  printing it. Binaries 755, files in `cp4/` 600, `sh -n initrun.sh` passes, no CR,
+  no `t1`.
+- [ ] 4. All other components are identical to those of the running image.
+- [ ] 5. A rollback image (previous source and login, higher `CP4_FW_VERSION`)
+  passed the same checks. Keep the running image and the official package too.
+- [ ] 6. The broker accepts the login `cp4-doorbell` with the first line of that
+  exact password file, and lets it publish and subscribe on `cp4-doorbell/#` and
+  `homeassistant/device/cp4_doorbell/config`.
+- [ ] 7. Home Assistant: backup made; automations that read these entities cope with
+  *unknown*, and motion automations use the event entity.
+- [ ] 8. The file on the card is complete (next section, step 1).
+
+## 5. Flash
 
 > **Risk.** Flashing a modified image can leave the camera unusable.
 > Recovery is only known to work while the camera still boots to its
@@ -131,8 +159,11 @@ Details and recovery notes: cp4re
 [FIRMWARE.md, Installing](https://github.com/ptaru/cp4re/blob/main/docs/FIRMWARE.md#installing).
 
 1. Copy `$OUT/custom.dav` (default `~/cp4-local/build/out/custom.dav`) to
-   the root of a FAT32 SD card as `ezviz.dav`, and insert the card into the
-   camera.
+   the root of a FAT32 SD card as `ezviz.dav`. Use a card reader, eject the card
+   properly, compare the MD5 of the file on the card and insert it into the camera.
+   If you copy over SSH instead: Linux on the camera is powered off without
+   unmounting, and an MD5 taken right after the copy is read from memory. Run `sync`,
+   then compare size and MD5 again **in a later wake** before you start the upgrade.
 2. On the touchscreen, start **Local Upgrade**. Keep the camera powered and
    leave the card in until it reports completion.
 3. The camera reboots by itself. If instead the screen freezes after the

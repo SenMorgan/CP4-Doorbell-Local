@@ -59,6 +59,14 @@ folder "CP4_SERIAL='a b'";             expect 1 CP4_SERIAL "a space in the seria
 folder CP4_MQTT_PORT=65536;            expect 1 CP4_MQTT_PORT "port too high"
 folder CP4_MQTT_PORT=0;                expect 1 CP4_MQTT_PORT "port zero"
 folder; : > "$WORK/keys/mqtt.pass.cp4-doorbell"; expect 1 mqtt.pass.cp4-doorbell "an empty password"
+pw() { folder; printf "$1" > "$WORK/keys/mqtt.pass.cp4-doorbell"; }
+long=$(printf 'a%.0s' $(seq 127))
+pw "$long\n";          expect 0 ""                "a password of 127 bytes"
+pw "$long";             expect 0 ""                "a password without a line feed"
+pw "${long}a\n";       expect 1 "1-127 bytes"     "a password of 128 bytes"
+pw "\n";               expect 1 "1-127 bytes"     "an empty first line"
+pw "one\ntwo\n";      expect 1 "one line"        "a password file of two lines"
+pw "one\n\n";         expect 1 "one line"        "a password file with an empty second line"
 folder; mv "$WORK/keys/mqtt.pass.cp4-doorbell" "$WORK/keys/mqtt.pass"
                                        expect 1 mqtt.pass.cp4-doorbell "only the password of the old login"
 folder CP4_MQTT_USER=cp4;              expect 0 "CP4_MQTT_USER is ignored" "a leftover login name"

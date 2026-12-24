@@ -109,3 +109,35 @@ async def test_removing_upload_removes_entities(ha_device):
 async def test_no_entity_id_contains_a_serial(ha_device):
     await ha_device.discover()
     assert not [e for e in ha_device.entity_ids() if "0123456789ab" in e]
+
+
+async def test_unread_keys_keep_the_last_values(ha_device, caplog):
+    """A state sent before the telemetry was read leaves the lasting keys out."""
+    contract = ha_device.contract
+    sample = contract.samples()[0]
+    await ha_device.discover()
+    await ha_device.publish(sample["topic"], sample["payload"])
+    await ha_device.advance(600000)
+    unread = '{"wake_reason":"network","screen":null,"wifi_signal":null,"talking":"OFF"}'
+    await ha_device.publish(sample["topic"], unread)
+    assert ha_device.state("sensor.cp4_doorbell_wake_reason") == "network"
+    assert [ha_device.state(e) for e in (SCREEN, WIFI)] == ["unknown"] * 2
+    await ha_device.advance(10000)          # past the expiry of the first message
+    kept = [e for e in lasting(contract) if e != "sensor.cp4_doorbell_wake_reason"]
+    assert len(kept) == 9, kept
+    for entity_id in kept:
+        assert ha_device.state(entity_id) == sample["expect"][entity_id], entity_id
+    assert "Template variable" not in caplog.text
+    assert "invalid option" not in caplog.text
+
+
+async def test_unread_keys_on_a_new_install_are_unknown(ha_device, caplog):
+    contract = ha_device.contract
+    await ha_device.discover()
+    await ha_device.publish(contract.samples()[0]["topic"],
+                            '{"wake_reason":"network","screen":null,"wifi_signal":null,"talking":"OFF"}')
+    for entity_id in lasting(contract):
+        if entity_id != "sensor.cp4_doorbell_wake_reason":
+            assert ha_device.state(entity_id) == "unknown", entity_id
+    assert "Template variable" not in caplog.text
+    assert "invalid option" not in caplog.text

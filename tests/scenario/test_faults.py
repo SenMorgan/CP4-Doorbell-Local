@@ -52,6 +52,49 @@ class Faults(ScenarioTest):
         self.pause()
         self.assertEqual([], self.broker.publishes(DOORBELL))
 
+    def press_without_puback(self):
+        self.broker.withhold = DOORBELL
+        self.camera.set_word(BELL_COUNT, 1)
+        self.assertEqual(1, self.exit_code())
+        self.assertEqual(1, len(self.broker.publishes(DOORBELL)))
+
+    def test_press_without_puback_is_sent_again_on_a_new_connection(self):
+        self.boot(4)
+        self.wait_awake()
+        self.press_without_puback()
+        self.assertIsNone(self.camera.read("tmp/cp4-mqtt.bell-sent"))
+        self.restart()
+        self.broker.wait_publish(DOORBELL)
+        self.wait_awake()
+        self.pause()
+        self.assertEqual(1, len(self.broker.publishes(DOORBELL)))
+        self.assertEqual("1\n", self.camera.read("tmp/cp4-mqtt.bell-sent"))
+
+    def test_press_is_given_up_after_two_connections(self):
+        self.boot(4)
+        self.wait_awake()
+        self.press_without_puback()
+        self.restart(withhold_puback_for=DOORBELL)
+        self.assertEqual(1, self.exit_code())
+        self.assertEqual(1, len(self.broker.publishes(DOORBELL)))
+        self.restart()
+        self.wait_awake()
+        self.pause()
+        self.assertEqual([], self.broker.publishes(DOORBELL))
+        self.camera.set_word(BELL_COUNT, 2)               # a later press has its own tries
+        self.broker.wait_publish(DOORBELL)
+
+    def test_silent_connection_is_noticed_by_the_missing_pingresp(self):
+        self.boot(4)
+        self.wait_awake()
+        self.pause(0.8)                                   # answered pings keep it alive
+        self.assertTrue(self.running())
+        self.assertTrue([p for p in self.broker.packets if p.kind == "PINGREQ"])
+        start = time.monotonic()
+        self.broker.mute_ping = True
+        self.assertEqual(1, self.exit_code())
+        self.assertLess(time.monotonic() - start, 1.0)
+
     def test_connack_refused_exits_without_retry(self):
         self.boot(2, broker=dict(connack_code=5))
         self.assertEqual(1, self.exit_code())

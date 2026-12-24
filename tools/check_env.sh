@@ -48,6 +48,12 @@ CP4_DEVICE_ID=${CP4_SLUG//-/_}
 for f in "mqtt.pass.$CP4_SLUG" video.key; do
   [ -s "$CP4_PRIVATE/$f" ] || die "missing $CP4_PRIVATE/$f"
 done
+# cp4-mqtt takes the first line, at most 127 bytes. A wrong file would only show on the
+# camera, as a refused login and no events. Never print any of it.
+P="$CP4_PRIVATE/mqtt.pass.$CP4_SLUG"
+[ "$(tail -n +2 "$P" | wc -c)" -eq 0 ] || die "mqtt.pass.$CP4_SLUG: the password must be one line"
+L=$(head -n1 "$P" | tr -d '\r\n' | wc -c)
+[ "$L" -ge 1 ] && [ "$L" -le 127 ] || die "mqtt.pass.$CP4_SLUG: the password must be 1-127 bytes"
 # cp4-video refuses to start without a usable key: check it here, not on the camera.
 head -n1 "$CP4_PRIVATE/video.key" | grep -Eq '^[0-9A-Fa-f]{16,64}[[:space:]]*$' ||
   die "video.key: one line of 16-64 hex digits (openssl rand -hex 16)"

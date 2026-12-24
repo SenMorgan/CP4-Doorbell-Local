@@ -35,8 +35,11 @@ Assistant shows the raw key with a capital first letter.
 
 ### The state document
 
-`cp4-doorbell/state` is one JSON object, not retained, with every key in every
-message; `null` means "not readable" and shows as *unknown*:
+`cp4-doorbell/state` is one JSON object, not retained; `null` means "not readable"
+and shows as *unknown*. Keys of values that outlive a sleep (battery to
+`charge_state`, `night_mode`, `clip_upload`, `last_clip`) are left out until they
+were read, and Home Assistant keeps the last value. On an unverified vendor build
+they are all `null`.
 
 ```json
 {"wake_reason":"motion","battery":87,"temperature":21,"charging":"OFF","charger_connected":"OFF","power_source":"battery","charge_state":"not_charging","night_mode":"OFF","screen":"OFF","wifi_signal":72,"talking":"OFF","clip_upload":"ok","last_clip":"2026-12-18/075150.ts"}
@@ -54,13 +57,24 @@ It is sent when something changes (the Wi-Fi signal alone at most every 10 s), e
 
 Step 4 waits until the battery, night mode, screen and Wi-Fi signal can be read,
 a few seconds into the boot and at most 6 s after the camera reached the broker. So
-**when `awake` turns on, every value is fresh** and automations need no delay. A
-value that was not readable within 6 s is *unknown*.
+**when `awake` turns on, every value is fresh** and automations need no delay. What
+was not readable within 6 s keeps its previous value; `screen` and `wi_fi_signal`
+are *unknown*.
 
 A wake event that the broker did not acknowledge within 6 s is sent once more on a
 new connection. If only the acknowledgement was lost, that press or motion arrives
-twice. A press made while already awake is never sent twice for a lost
-acknowledgement; one that could not be sent at all is sent after the service restarts.
+twice.
+
+A doorbell press made while awake is handled the same way: without an
+acknowledgement the service drops the connection, restarts after 5 s and sends the
+press once more (it arrives twice if only the acknowledgement was lost). It is lost
+if both attempts fail or the camera falls asleep first. A connection that stops
+answering pings is dropped within about 10 s. A Home button press is sent once.
+
+When the service drops the connection itself, the broker publishes its last will:
+`awake` goes `OFF` and, about 7-10 s later, `ON` again while the camera never slept.
+The events are not repeated by this. Trigger automations on the events rather than
+on `awake`, or require `for: "00:00:15"` on a trigger on `awake` `OFF`.
 
 ### Freshness
 
@@ -112,9 +126,15 @@ Home Assistant first.
    confirming yet.
 4. `./migrate_v4_to_v5.sh <SERIAL> clear`, check that the device is gone from Home
    Assistant, then `./migrate_v4_to_v5.sh <SERIAL> restore`.
-5. Confirm the upgrade. Values of the sensors may appear only about 30 s after the
+5. Confirm the upgrade, and while the camera writes the flash run
+   `./migrate_v4_to_v5.sh <SERIAL> clear` once more: a v4 service that started again
+   after the first `clear` has published its discovery and values again. Values of the sensors may appear only about 30 s after the
    first boot (Home Assistant has to subscribe to the new topics first).
-6. Assign the device to its area again, re-apply entity customisations, and change
+6. Wake the camera if needed and check the entity ids. If one ends in `_2`, the old
+   device came back: remove the v5 discovery
+   (`mosquitto_pub -r -n -t homeassistant/device/cp4_doorbell/config`, with the same
+   login), run `clear`, and wake the camera. History is not lost.
+7. Assign the device to its area again, re-apply entity customisations, and change
    automations that used `binary_sensor.cp4_doorbell_motion`, a `cp4/…` topic or an
    attribute.
 

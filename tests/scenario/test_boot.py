@@ -24,7 +24,7 @@ class Boot(ScenarioTest):
         self.assertEqual((golden("discovery-no-upload.json"), 0, True),
                          (discovery.payload, discovery.qos, discovery.retain))
         document = json.loads(state.payload)
-        self.assertEqual(KEYS, list(document))
+        self.assertEqual(KEYS[:-2], list(document))     # nothing uploaded yet
         self.assertEqual(("doorbell", 87, 21), (document["wake_reason"], document["battery"],
                                                 document["temperature"]))
         self.assertEqual((False, 0), (state.retain, state.qos))
@@ -85,14 +85,15 @@ class Boot(ScenarioTest):
         self.assertEqual([STATE, AWAKE], topics[:2])
         self.assertEqual(87, self.states()[0]["battery"])
 
-    def test_first_state_deadline_publishes_nulls(self):
+    def test_first_state_deadline_leaves_unread_keys_out(self):
         self.boot(4, ready=False)
         self.wait_awake()
         first = self.broker.publishes(STATE)[0]
         connect = self.broker.packets[0]
         self.assertGreater(first.time - connect.time, 0.55)
         self.assertLess(first.time - connect.time, 1.2)
-        self.assertIsNone(json.loads(first.payload)["battery"])
+        document = json.loads(first.payload)
+        self.assertEqual(["wake_reason", "night_mode", "screen", "wifi_signal", "talking"], list(document))
         self.assertIn("missing: battery wifi_signal", self.output())
 
     def test_unverified_build_reports_wake_reason_only(self):
@@ -147,23 +148,23 @@ class Boot(ScenarioTest):
                 self.make_broker()
                 self.start()
                 first = self.wait_state()
-                self.assertEqual((None, None), (first["clip_upload"], first["last_clip"]))
+                self.assertEqual(set(), {"clip_upload", "last_clip"} & set(first))
                 self.assertTrue(self.running())
                 self.stop()
                 import os
                 os.remove(self.camera.path("mnt/mmc01/" + name))
 
-    def test_without_nas_conf_the_upload_keys_stay_null(self):
+    def test_without_nas_conf_there_are_no_upload_keys(self):
         self.make_camera(4)
         self.camera.ready()
         self.camera.write("mnt/mmc01/cp4-mqtt.upload", "ok 2026-12-18/075150.ts\n")
         self.make_broker()
         self.start()
         first = self.wait_state()
-        self.assertEqual((None, None), (first["clip_upload"], first["last_clip"]))
+        self.assertEqual(set(), {"clip_upload", "last_clip"} & set(first))
 
-    def test_memory_without_a_battery_poll_stays_null(self):
+    def test_memory_without_a_battery_poll_has_no_battery_keys(self):
         self.boot(4)
         self.camera.set_word(BAT_TS, -1)
         first = self.wait_state()
-        self.assertIsNone(first["battery"])
+        self.assertNotIn("battery", first)

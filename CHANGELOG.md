@@ -30,10 +30,14 @@ unchanged.
 
 ### Changed
 - `awake` turns on after the first state document, a few seconds later than in v4.
-- A wake event is sent again, once, if the broker did not acknowledge it.
-- A doorbell press while awake that could not be sent is sent after the restart.
+- A wake event or doorbell press is sent again, once, on a new connection if the
+  broker did not acknowledge it.
+- Keys of values that were not read are left out of the state document; Home
+  Assistant keeps the last value.
 
 ### Fixed
+- A connection that stops answering is noticed and replaced.
+- The build checks that the password file is one line of 1-127 bytes.
 - Values are fresh when `awake` turns on; automations need no delay.
 - `awake` turns off at sleep instead of about 15 s later.
 - A host name in `device.env` is refused at build time (the camera cannot resolve it).

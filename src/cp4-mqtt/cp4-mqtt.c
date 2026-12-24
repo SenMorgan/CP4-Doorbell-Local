@@ -82,6 +82,12 @@
 #ifndef BAT_EVERY_MS
 #define BAT_EVERY_MS 5000
 #endif
+#ifndef PING_EVERY_MS
+#define PING_EVERY_MS 5000                /* nothing sent or heard for this long: PINGREQ */
+#endif
+#ifndef PINGRESP_MS
+#define PINGRESP_MS 5000                  /* no answer by then: the connection is dead */
+#endif
 #define COUNTER_WAIT_MS 2000
 #define PKT_CAP 16384                     /* one whole discovery document */
 #define RX_CAP 512                        /* larger packets are read and dropped */
@@ -107,6 +113,7 @@
 #define EVENT_SENT "/tmp/cp4-mqtt.event-sent"
 #define EVENT_TRIES "/tmp/cp4-mqtt.event-tries"
 #define BELL_SENT "/tmp/cp4-mqtt.bell-sent"       /* presses reported this boot */
+#define BELL_TRIES "/tmp/cp4-mqtt.bell-tries"     /* press number * 100 + unacknowledged sends */
 #define COUNTED "/tmp/cp4-mqtt.wake-counted"
 
 #define SRC_HOME 1
@@ -117,7 +124,8 @@
 static int sock = -1;
 static int lost;                          /* the connection is unusable */
 static uint16_t next_id = 1;
-static uint64_t last_tx;
+static uint64_t last_tx, last_rx;
+static uint64_t ping_sent;                /* 0 = no PINGREQ waiting for an answer */
 
 static uint8_t tx[PKT_CAP];
 static uint8_t rx[RX_CAP];
@@ -212,6 +220,8 @@ static int receive(int timeout_ms) {
     int r = read_some(&type, 1, timeout_ms);
     if (r == 1) return 0;
     if (r) goto gone;
+    last_rx = plat_now_ms();
+    ping_sent = 0;                        /* anything from the broker proves the path */
     do {
         if (read_some(length + n, 1, 2000)) goto gone;
         r = mq_remaining_length(length, ++n, &size, &used);
@@ -355,6 +365,7 @@ static int sample(uint64_t now) {
     if (telemetry.mem == VENDOR_MEM_NOT_YET && now >= telemetry.next_mem_try) {
         telemetry.next_mem_try = now + MEM_RETRY_MS;
         telemetry.mem = plat_open_vendor_mem();
+        state.unsupported = telemetry.mem == VENDOR_MEM_OTHER_BUILD;
         if (telemetry.mem >= 0) plat_log("telemetry on");
     }
     if (telemetry.mem < 0) return 0;
@@ -381,8 +392,26 @@ static int sample(uint64_t now) {
 
 /* ---------- events ---------- */
 
-/* Presses while awake. Returns -1 if a doorbell press could not be sent: the
- * restarted service sends it, because it is not marked as reported. */
+/* Sends doorbell press number n of this boot. 0 done: acknowledged, or given up after
+ * EVENT_MAX_TRIES connections without an acknowledgement. -1: the connection is to be
+ * dropped, and the restarted service sends the press again. */
+static int send_press(int32_t n) {
+    int rc = publish_acked(T_EVENT("doorbell"), EV_PRESS, 0);
+    if (rc > 0) {
+        long kept = plat_read_long(BELL_TRIES, 0);
+        long tries = (kept / 100 == n ? kept % 100 : 0) + 1;
+        plat_write_long(BELL_TRIES, n * 100L + tries);
+        if (tries < EVENT_MAX_TRIES) return -1;
+        plat_log("doorbell press given up after %ld tries", tries);
+    } else if (rc < 0) {
+        return -1;                        /* not sent: does not count as a try */
+    }
+    plat_write_long(BELL_SENT, n);
+    return rc ? -1 : 0;
+}
+
+/* Presses while awake. Returns -1 if the connection is to be dropped: a doorbell
+ * press that is not marked as reported is sent by the restarted service. */
 static int report_presses(struct ev_state *events, uint64_t now) {
     struct ev_input in = { .bell_count = -1, .sleeping = 1, .now_s = plat_time_s(), .now_ms = now };
     struct ev_output out;
@@ -404,8 +433,7 @@ static int report_presses(struct ev_state *events, uint64_t now) {
     }
     for (int left = out.doorbell_presses - 1; left >= 0; left--) {
         plat_log("doorbell press");
-        if (publish_acked(T_EVENT("doorbell"), EV_PRESS, 0) < 0) return -1;
-        plat_write_long(BELL_SENT, out.bell_base - left);
+        if (send_press(out.bell_base - left)) return -1;
     }
     for (int i = 0; i < out.home_presses; i++) {
         plat_log("home button");
@@ -616,8 +644,16 @@ int main(int argc, char **argv) {
             publish_state(&sent, &sent_ms);
         }
 
-        if (now - last_tx >= KEEPALIVE_S * 1000 / 2)
-            send_bytes(tx, mq_pingreq_packet(tx, sizeof tx));
+        /* A dead Wi-Fi path swallows writes without an error: ask for an answer. */
+        now = plat_now_ms();
+        if (ping_sent) {
+            if (now - ping_sent >= PINGRESP_MS) {
+                plat_log("no answer to PINGREQ");
+                break;
+            }
+        } else if (now - last_tx >= PING_EVERY_MS || now - last_rx >= PING_EVERY_MS) {
+            if (!send_bytes(tx, mq_pingreq_packet(tx, sizeof tx))) ping_sent = now;
+        }
         if (lost) break;
     }
     plat_log("connection lost");

@@ -34,6 +34,7 @@ class FakeBroker:
         self.close_after = close_after_bytes_of          # (topic, bytes of the body)
         self.ack_delay = ack_delay
         self.silent_subscribe = silent_subscribe         # no SUBACK for this topic
+        self.mute_ping = False                           # no PINGRESP: a dead path
         self.packets = []
         self.connect = {}
         self._conn = None
@@ -175,5 +176,5 @@ class FakeBroker:
                 self._send(conn, publish_packet(topic, self.retained[topic].encode(), True))
         elif kind == "UNSUBSCRIBE":
             self._ack(conn, b"\xb0\x02" + body[:2])
-        elif kind == "PINGREQ":
+        elif kind == "PINGREQ" and not self.mute_ping:
             self._send(conn, b"\xd0\x00")
