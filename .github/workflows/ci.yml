@@ -1,0 +1,52 @@
+# Layers 1 and 2 (host tests) and the ARM compile are this project's own jobs; the
+# contract tests, the secret check and the tag check come from ha-device-kit.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    name: Host tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: make test
+      - name: The golden discovery documents are current
+        run: make golden && git diff --exit-code contract
+      - name: No old serial topics and no LAN addresses in tracked files
+        run: |
+          if git grep -nE 'cp4/[A-Z0-9]{9}\b|192\.168\.[0-9]+\.[0-9]+' -- . ':!.github'; then
+            exit 1
+          fi
+
+  arm:
+    name: ARM compile
+    runs-on: ubuntu-24.04
+    env:
+      ZIG_NAME: zig-x86_64-linux-0.17.0
+      ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Zig
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfLO "https://ziglang.org/download/0.17.0/$ZIG_NAME.tar.xz"
+          echo "$ZIG_SHA256  $ZIG_NAME.tar.xz" | sha256sum -c
+          tar -xf "$ZIG_NAME.tar.xz"
+      - name: Compile both services
+        run: ZIG="$RUNNER_TEMP/$ZIG_NAME/zig" OUT="$RUNNER_TEMP/out" tools/build.sh bin
+
+  # Needs the v1.0.0 tag of ha-device-kit on GitHub.
+  device:
+    uses: SenMorgan/ha-device-kit/.github/workflows/device-ci.yml@v1.0.0
+    with:
+      contract_only: true
+      version_file: src/common/version.h
+      version_define: CP4_VERSION
