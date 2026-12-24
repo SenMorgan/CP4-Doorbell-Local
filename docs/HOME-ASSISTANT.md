@@ -2,40 +2,124 @@
 
 ## MQTT entities
 
-Needs the MQTT integration and a broker, e.g. the Mosquitto add-on, with a
-login for the camera (see [BUILD.md](BUILD.md)).
+Needs the MQTT integration and a broker, e.g. the Mosquitto add-on, with the login
+`cp4-doorbell` for the camera (see [BUILD.md](BUILD.md)).
 
-cp4-mqtt publishes retained discovery under `homeassistant/` for one device,
-**CP4 Doorbell**. State topics are `cp4/<serial>/...`; `cp4/<serial>/status`
-is `online` while the camera is awake, set to `offline` by the last will.
+cp4-mqtt publishes one retained discovery message,
+`homeassistant/device/cp4_doorbell/config`, for one device, **CP4 Doorbell**. All its
+topics are below `cp4-doorbell/`.
 
-| Entity | Type | Notes |
-|---|---|---|
-| Doorbell | event (`doorbell`, `press`) | Presses that wake the camera and presses while awake |
-| Home button | event (`button`, `press`) | The button under the screen |
-| Motion | binary_sensor | PIR wake |
-| Awake | binary_sensor | Linux is up. Goes off ~15 s after the camera sleeps (last will) |
-| Wake reason | sensor (enum) | `home`, `doorbell`, `network`, `motion`, `other` |
-| Network wakes today | sensor | `total_increasing`, resets at midnight UTC; attributes from the JSON topic `wake_count` (`count`, `limit`, `remaining`, ...) |
-| Battery | sensor, % | |
-| Temperature | sensor, °C | As reported by the power MCU |
-| Charging, Charger connected | binary_sensor | |
-| Power source | sensor (enum) | `battery`, `usb`, `unknown` |
-| Charge state | sensor (enum) | `not_charging`, `charging`, `charged`, `unknown` |
-| Night mode | binary_sensor | IR-cut filter state |
-| Screen | binary_sensor | Indoor touchscreen on/off |
-| Wi-Fi signal | sensor, % | |
-| Talking | binary_sensor | On while audio from Home Assistant plays on the outdoor speaker |
-| Talk volume | number, 0–100 % (config) | Speaker level for talking: 0 mute, 50 unchanged, 60 default (+2.4 dB), 100 = ×4 (+12 dB) through a limiter. Retained, so it survives sleep |
-| Talk voice threshold | number, −70…−20 dBFS (config) | Talk audio louder than this counts as voice: it is played and mutes the camera microphone. Default −42. Retained |
-| Clip upload | sensor (enum, diagnostic) | Only with `nas.conf`. Outcome of the last upload attempt: `ok`, `skipped` (clip given up), `unreachable`, `refused` (server said no: space, permission). Clips wait on the SD card while `unreachable` or `refused` |
-| Last clip | sensor (diagnostic) | Only with `nas.conf`. Path of the last uploaded clip on the server, `YYYY-MM-DD/HHMMSS.ts` |
+| Entity (`<platform>.cp4_doorbell_…`) | Type | Topic | Notes |
+|---|---|---|---|
+| `doorbell` | event (`press`) | `doorbell/event` | Presses that wake the camera and presses while awake |
+| `home_button` | event (`press`) | `home_button/event` | The button under the screen |
+| `motion` | event (`detected`) | `motion/event` | The PIR sensor woke the camera |
+| `awake` | binary_sensor | `awake/state` | Linux is up. `OFF` when the camera starts going to sleep; the broker's last will is the fallback, about 15 s later |
+| `wake_reason` | sensor (enum) | `state` | `home`, `doorbell`, `network`, `motion`, `other` |
+| `network_wakes_today` | sensor | `network_wakes_today/state` | `total_increasing`; the day changes at midnight of the camera clock |
+| `battery`, `temperature` | sensor, %, °C | `state` | As reported by the power MCU |
+| `charging`, `charger_connected` | binary_sensor | `state` | |
+| `power_source` | sensor (enum) | `state` | `battery`, `usb` |
+| `charge_state` | sensor (enum) | `state` | `not_charging`, `charging`, `charged` |
+| `night_mode` | binary_sensor | `state` | IR-cut filter state |
+| `screen` | binary_sensor | `state` | Indoor touchscreen on/off |
+| `wi_fi_signal` | sensor, % | `state` (`wifi_signal`) | |
+| `talking` | binary_sensor | `state` | On while audio from Home Assistant plays on the outdoor speaker |
+| `talk_volume` | number, 0–100 % (config) | `talk_volume/set`, `…/state` | Speaker level for talking: 0 mute, 50 unchanged, 60 default (+2.4 dB), 100 = ×4 (+12 dB) through a limiter |
+| `talk_voice_threshold` | number, −70…−20 dBFS (config) | `talk_voice_threshold/set`, `…/state` | Talk audio louder than this counts as voice: it is played and mutes the camera microphone. Default −42 |
+| `clip_upload` | sensor (enum, diagnostic) | `state` | Only with `nas.conf`. Outcome of the last upload attempt: `ok`, `skipped` (clip given up), `unreachable`, `refused` (server said no: space, permission). Clips wait on the SD card while `unreachable` or `refused` |
+| `last_clip` | sensor (diagnostic) | `state` | Only with `nas.conf`. Path of the last uploaded clip on the server, `YYYY-MM-DD/HHMMSS.ts` |
 
-Enum values are lowercase keys: MQTT entities have no state translations,
-so Home Assistant shows the raw key with a capital first letter.
+Enum values are lowercase keys: MQTT entities have no state translations, so Home
+Assistant shows the raw key with a capital first letter.
 
-Telemetry is read only while the camera is awake. Between wakes the entities
-keep their last value.
+### The state document
+
+`cp4-doorbell/state` is one JSON object, not retained, with every key in every
+message; `null` means "not readable" and shows as *unknown*:
+
+```json
+{"wake_reason":"motion","battery":87,"temperature":21,"charging":"OFF","charger_connected":"OFF","power_source":"battery","charge_state":"not_charging","night_mode":"OFF","screen":"OFF","wifi_signal":72,"talking":"OFF","clip_upload":"ok","last_clip":"2026-12-18/075150.ts"}
+```
+
+It is sent when something changes (the Wi-Fi signal alone at most every 10 s), every
+30 s while awake, and one last time when the camera goes to sleep.
+
+### What happens at a wake
+
+1. the event of the button or motion that woke the camera;
+2. discovery, then the two retained commands are read;
+3. after a network wake, the daily counter;
+4. the first state document, then `awake` `ON`.
+
+Step 4 waits until the battery, night mode, screen and Wi-Fi signal can be read,
+a few seconds into the boot and at most 6 s after the camera reached the broker. So
+**when `awake` turns on, every value is fresh** and automations need no delay. A
+value that was not readable within 6 s is *unknown*.
+
+A wake event that the broker did not acknowledge within 6 s is sent once more on a
+new connection. If only the acknowledgement was lost, that press or motion arrives
+twice. A press made while already awake is never sent twice for a lost
+acknowledgement; one that could not be sent at all is sent after the service restarts.
+
+### Freshness
+
+| Entities | Behaviour while the camera sleeps |
+|---|---|
+| `screen`, `talking`, `wi_fi_signal` | *unknown* when the camera goes to sleep, *unavailable* 90 s after the last message |
+| `wake_reason`, `battery`, `temperature`, `charging`, `charger_connected`, `power_source`, `charge_state`, `night_mode`, `clip_upload`, `last_clip` | keep their value; *unavailable* after 7 days without a single wake |
+| `awake`, `network_wakes_today`, the two numbers | retained: always there, with no sign of staleness |
+
+After a Home Assistant restart, sensors may be *unavailable* until the next wake.
+The two numbers are stored by the broker as retained commands, so a slider moved
+while the camera sleeps takes effect at the next wake.
+
+Example: react to motion.
+
+```yaml
+automation:
+  - alias: Doorbell motion
+    triggers:
+      - trigger: state
+        entity_id: event.cp4_doorbell_motion
+        not_from: [unavailable]
+        not_to: [unavailable, unknown]
+    actions:
+      - action: notify.notify
+        data:
+          message: Motion at the door
+```
+
+## Upgrading from v4
+
+v5 changes every topic and `unique_id`. The entity ids stay (except motion, which is
+now `event.cp4_doorbell_motion` instead of a binary sensor), and so does their
+history, **if the v4 device is removed before the first v5 boot**. Otherwise the new
+entities get `_2` ids. Attributes of v4 are gone.
+
+The camera cannot be kept off the network (any motion wakes it, and v4 publishes its
+discovery again), so remove the old device in the minute the upgrade takes. Back up
+Home Assistant first.
+
+1. Create the broker login `cp4-doorbell` and build the v5 image
+   ([BUILD.md](BUILD.md)). Build a v4 image with a higher `CP4_FW_VERSION` too: it is
+   your rollback.
+2. Copy `tools/migrate_v4_to_v5.sh` to a shell that has `mosquitto_pub` and
+   `mosquitto_sub` (e.g. the SSH add-on), set `MQTT_USER` and `MQTT_PASSWORD_FILE` to
+   a login that may use both topic trees, and run
+   `./migrate_v4_to_v5.sh <SERIAL> save`.
+3. Put the image on the SD card, wake the camera and open **Local Upgrade**, without
+   confirming yet.
+4. `./migrate_v4_to_v5.sh <SERIAL> clear`, check that the device is gone from Home
+   Assistant, then `./migrate_v4_to_v5.sh <SERIAL> restore`.
+5. Confirm the upgrade. Values of the sensors may appear only about 30 s after the
+   first boot (Home Assistant has to subscribe to the new topics first).
+6. Assign the device to its area again, re-apply entity customisations, and change
+   automations that used `binary_sensor.cp4_doorbell_motion`, a `cp4/…` topic or an
+   attribute.
+
+Rollback: put the v4 image on the card, open Local Upgrade, run
+`./migrate_v4_to_v5.sh <SERIAL> rollback`, then confirm.
 
 ## Video
 
@@ -139,7 +223,7 @@ on our camera the Wi-Fi module stopped answering LAN wake packets after about
 99 in a day (an observation on one unit, not a specification). Avoid:
 
 - automations that take snapshots in a loop while the camera may already be
-  asleep: `Awake` turns off only ~15 s after the camera sleeps;
+  asleep: after an abrupt power-off `Awake` turns off only ~15 s later;
 - dashboards that show a live camera tile permanently;
 - recording or preload on the go2rtc streams.
 

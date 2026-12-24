@@ -22,7 +22,7 @@ repository**, and ends up only inside the image:
 ```
 $CP4_PRIVATE/
   device.env        serial, broker, version (from device.env.example)
-  mqtt.pass         MQTT password of the camera's broker login, one line
+  mqtt.pass.cp4-doorbell   password of the broker login cp4-doorbell, one line
   video.key         stream access key: hex digits, one line (16-64, use 32)
   nas.conf          (optional) FTP server for event clip upload, see nas.conf.example
   authorized_keys   (SSH only) your ed25519 public key
@@ -36,12 +36,18 @@ openssl rand -hex 16 > ~/cp4-local/keys/video.key
 ```
 
 Home Assistant needs the same key as `cp4_video_key` in its `secrets.yaml`.
-Create a broker login for the camera, for example in the Mosquitto add-on
-`logins`. Its password goes into `mqtt.pass`.
+Create the broker login `cp4-doorbell` for the camera, for example in the Mosquitto
+add-on `logins`. Its password goes into `mqtt.pass.cp4-doorbell`.
 
-`device.env` is sourced as a shell script. `build.sh` accepts only plain
-values: letters, digits and `.` `_` `-` (`:` too in `CP4_MQTT_HOST`);
-`CP4_FW_VERSION` is three numbers, e.g. `5.3.20`.
+`device.env` is sourced as a shell script. `tools/check_env.sh`, which `build.sh`
+runs first, accepts only plain values: letters, digits, `_` and `-` in `CP4_SERIAL`;
+`CP4_MQTT_HOST` is an IPv4 address (the camera resolves no names);
+`CP4_FW_VERSION` is three numbers, e.g. `5.3.20`, and counts your flashes: it is not
+the project version.
+
+For a second camera set `CP4_INSTANCE`, e.g. `garden`: the slug becomes
+`cp4-doorbell-garden` (topics, client id and login), the password file
+`mqtt.pass.cp4-doorbell-garden`, and the entity ids `…cp4_doorbell_garden_…`.
 
 ### Event clip upload (optional)
 
@@ -91,7 +97,7 @@ tools/build.sh
 ```
 
 `build.sh` does the following:
-1. compiles `cp4-mqtt` and `cp4-video`;
+1. checks your private folder, then compiles `cp4-mqtt` and `cp4-video`;
 2. unpacks the official package with cp4re;
 3. removes the factory test tool `t1` to make room;
 4. adds the binaries and your private files;
@@ -100,7 +106,17 @@ tools/build.sh
 
 Check the reported `partition_free`: app0 is only 6 MiB.
 
-`tools/build.sh bin` only compiles the two binaries.
+`tools/build.sh bin` only compiles the two binaries, with the default identity.
+
+`make test` runs the host tests (gcc with sanitizers, Python 3): the pure units, the
+real `cp4-mqtt` against a scripted broker and a fake file tree, the input checks and
+the migration script. The contract tests against Home Assistant core come from
+[ha-device-kit](https://github.com/SenMorgan/ha-device-kit) `v1.0.0`:
+
+```sh
+docker build -t hakit-contract:1.0.0 <ha-device-kit>/contract
+docker run --rm -v "${PWD}:/work" -w /work hakit-contract:1.0.0 pytest contract -q
+```
 
 ## 4. Flash
 
@@ -129,11 +145,11 @@ unchanged `ezapp`, not from `CP4_FW_VERSION`.
 
 After the first boot, wake the camera (Home button, or walk past it). Home
 Assistant should discover a device **CP4 Doorbell** within a few seconds. Its
-firmware field shows `local-<n>`, the version of `cp4-mqtt`. If nothing
+firmware field shows the project version, e.g. `5.0.0`. If nothing
 appears:
 - check that the camera reaches `CP4_MQTT_HOST` on `CP4_MQTT_PORT`;
-- check that the broker accepts the login `CP4_MQTT_USER` with the password
-  from `mqtt.pass`: the broker log shows refused logins.
+- check that the broker accepts the login `cp4-doorbell` with the password from
+  `mqtt.pass.cp4-doorbell`: the broker log shows refused logins.
 
 Rollback works the same way, with your previous image or the official
 package, as long as the camera still boots to its touchscreen UI: Local
