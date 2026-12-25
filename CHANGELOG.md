@@ -6,7 +6,7 @@ v4.11 are described in the commit history.
 ## [5.0.0] - unreleased
 
 `cp4-mqtt` moves to the contract of the
-[ha-device-kit](https://github.com/SenMorgan/ha-device-kit) fleet. `cp4-video` is
+[HA-Device-Kit](https://github.com/SenMorgan/HA-Device-Kit) fleet. `cp4-video` is
 unchanged.
 
 ### Breaking
@@ -17,7 +17,9 @@ unchanged.
 - The doorbell sends the event type `ring`, not `press`: Home Assistant requires it from
   2027.4 on. Accept both in automations before you flash.
 - Motion is an `event` entity (`detected`) instead of a binary sensor.
-- Values are keys of one JSON document, `cp4-doorbell/state`.
+- Values are keys of one JSON document, `cp4-doorbell/state`, which is not retained: a direct reader gets
+  nothing until the next wake.
+- Needs Home Assistant 2026.12.2 or newer.
 - Attributes are gone: wake `source`/`time`; battery `status_code`, `source_code`,
   `updated`; counter `limit`, `remaining`, `prev`, `blocked_today`, `date_utc`.
 - Vendor codes without a name are *unknown*; the option `unknown` is gone.

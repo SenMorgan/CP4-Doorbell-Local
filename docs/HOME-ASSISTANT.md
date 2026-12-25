@@ -2,7 +2,7 @@
 
 ## MQTT entities
 
-Needs the MQTT integration and a broker, e.g. the Mosquitto add-on, with the login
+Needs Home Assistant 2026.12.2 or newer, the MQTT integration and a broker, e.g. the Mosquitto add-on, with the login
 `cp4-doorbell` for the camera (see [BUILD.md](BUILD.md)).
 
 cp4-mqtt publishes one retained discovery message,
@@ -114,6 +114,10 @@ entities get `_2` ids. Attributes of v4 are gone.
 The camera cannot be kept off the network (any motion wakes it, and v4 publishes its
 discovery again), so remove the old device in the minute the upgrade takes. Back up
 Home Assistant first.
+
+**Automations first:** the doorbell sends the event type `ring`, v4 sent `press`. An automation that
+checks the type must accept both before you flash, or the first ring goes unnoticed. Keep `press` as long
+as you may roll back.
 
 1. Create the broker login `cp4-doorbell` and build the v5 image
    ([BUILD.md](BUILD.md)). Build a v4 image with a higher `CP4_FW_VERSION` too: it is

@@ -1,4 +1,4 @@
-# What Home Assistant must make of discovery.json. Schema: docs/INTERFACES.md of ha-device-kit.
+# What Home Assistant must make of discovery.json. Schema: docs/INTERFACES.md of HA-Device-Kit.
 # discovery*.json are written by "make golden".
 kit_contract: 1
 device_class: E

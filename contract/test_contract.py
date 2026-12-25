@@ -1,5 +1,5 @@
 """Layer 3: real Home Assistant core code reads discovery.json and expected.yaml of this
-folder. The shared tests of ha-device-kit, and what is particular to this device."""
+folder. The shared tests of HA-Device-Kit, and what is particular to this device."""
 
 import json
 

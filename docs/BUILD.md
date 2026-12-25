@@ -114,10 +114,10 @@ empty. The room left before the next block is much smaller than `partition_free`
 `make test` runs the host tests (gcc with sanitizers, Python 3): the pure units, the
 real `cp4-mqtt` against a scripted broker and a fake file tree, the input checks and
 the migration script. The contract tests against Home Assistant core come from
-[ha-device-kit](https://github.com/SenMorgan/ha-device-kit) `v1.0.0`:
+[HA-Device-Kit](https://github.com/SenMorgan/HA-Device-Kit) `v1.0.0`:
 
 ```sh
-docker build -t hakit-contract:1.0.0 <ha-device-kit>/contract
+docker build -t hakit-contract:1.0.0 <HA-Device-Kit>/contract
 docker run --rm -v "${PWD}:/work" -w /work hakit-contract:1.0.0 pytest contract -q
 ```
 
@@ -143,7 +143,8 @@ All without the camera. Unpack the app partition of `custom.dav` with cp4re for 
   exact password file, and lets it publish and subscribe on `cp4-doorbell/#` and
   `homeassistant/device/cp4_doorbell/config`.
 - [ ] 7. Home Assistant: backup made; automations that read these entities cope with
-  *unknown*, and motion automations use the event entity.
+  *unknown*, motion automations use the event entity, and doorbell automations accept
+  the event types `press` and `ring`.
 - [ ] 8. The file on the card is complete (next section, step 1).
 
 ## 5. Flash
