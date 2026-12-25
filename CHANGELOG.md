@@ -14,6 +14,8 @@ unchanged.
   `cp4-doorbell`; the broker login is `cp4-doorbell`, its password file
   `mqtt.pass.cp4-doorbell`. `CP4_MQTT_USER` is no longer read.
 - One discovery message for the device; every `unique_id` is new.
+- The doorbell sends the event type `ring`, not `press`: Home Assistant requires it from
+  2027.4 on. Accept both in automations before you flash.
 - Motion is an `event` entity (`detected`) instead of a binary sensor.
 - Values are keys of one JSON document, `cp4-doorbell/state`.
 - Attributes are gone: wake `source`/`time`; battery `status_code`, `source_code`,

@@ -159,7 +159,7 @@ needs an extra network wake, except where it says so.
 
 | # | Check | Expected |
 |---|---|---|
-| 1 | Press the doorbell while the camera sleeps | Exactly one `doorbell` `press` event; the chime plays |
+| 1 | Press the doorbell while the camera sleeps | Exactly one `doorbell` `ring` event; the chime plays |
 | 2 | Press it again while awake | One more event per press |
 | 3 | Home button: from sleep, to turn the screen off, to turn it on | One `home_button` event each; none when the screen times out |
 | 4 | Walk past (PIR) | One `motion` event; `wake_reason` `motion` |

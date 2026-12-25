@@ -396,7 +396,7 @@ static int sample(uint64_t now) {
  * EVENT_MAX_TRIES connections without an acknowledgement. -1: the connection is to be
  * dropped, and the restarted service sends the press again. */
 static int send_press(int32_t n) {
-    int rc = publish_acked(T_EVENT("doorbell"), EV_PRESS, 0);
+    int rc = publish_acked(T_EVENT("doorbell"), EV_RING, 0);
     if (rc > 0) {
         long kept = plat_read_long(BELL_TRIES, 0);
         long tries = (kept / 100 == n ? kept % 100 : 0) + 1;
@@ -445,6 +445,7 @@ static int report_presses(struct ev_state *events, uint64_t now) {
 /* The event of whatever woke the camera, once per boot. 0 done, -1 try again on a
  * new connection. */
 static int report_wake(int source) {
+    const char *event = source == SRC_BELL ? EV_RING : source == SRC_PIR ? EV_DETECTED : EV_PRESS;
     const char *topic = source == SRC_BELL ? T_EVENT("doorbell") :
                         source == SRC_HOME ? T_EVENT("home_button") :
                         source == SRC_PIR ? T_EVENT("motion") : NULL;
@@ -454,7 +455,7 @@ static int report_wake(int source) {
             plat_log("wake event given up after %ld tries", tries);
         } else {
             plat_write_long(EVENT_TRIES, tries + 1);
-            if (publish_acked(topic, source == SRC_PIR ? EV_DETECTED : EV_PRESS, 0)) return -1;
+            if (publish_acked(topic, event, 0)) return -1;
         }
     }
     plat_marker_create(EVENT_SENT);

@@ -25,6 +25,8 @@
 #define T_SET(key) CP4_SLUG "/" key "/set"
 #define T_CTL_STATE(key) CP4_SLUG "/" key "/state"
 
+/* Home Assistant 2027.4 requires "ring" of an event with the device class doorbell. */
+#define EV_RING "{\"event_type\":\"ring\"}"
 #define EV_PRESS "{\"event_type\":\"press\"}"
 #define EV_DETECTED "{\"event_type\":\"detected\"}"
 

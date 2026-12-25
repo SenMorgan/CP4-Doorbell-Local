@@ -138,7 +138,7 @@ controls:
 events:
   event.cp4_doorbell_doorbell:
     key: doorbell
-    samples: [{payload: '{"event_type":"press"}', expect_event_type: press}]
+    samples: [{payload: '{"event_type":"ring"}', expect_event_type: ring}]
   event.cp4_doorbell_home_button:
     key: home_button
     samples: [{payload: '{"event_type":"press"}', expect_event_type: press}]

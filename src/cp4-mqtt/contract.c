@@ -42,7 +42,7 @@ static const char AFTER_SERIAL[] =
     STAT(T_STATE) ","
     "\"cmps\":{"
     HEAD("event", "doorbell") STAT(T_EVENT("doorbell"))
-        ",\"evt_typ\":[\"press\"]" CLASS("doorbell") "},"
+        ",\"evt_typ\":[\"ring\"]" CLASS("doorbell") "},"
     HEAD("event", "home_button") STAT(T_EVENT("home_button"))
         ",\"evt_typ\":[\"press\"]" NAME("Home button") CLASS("button") "},"
     HEAD("event", "motion") STAT(T_EVENT("motion"))

@@ -1,6 +1,6 @@
 import json
 
-from common import AWAKE, DOORBELL, HOME, PRESS, STATE, ScenarioTest
+from common import AWAKE, DOORBELL, HOME, RING, STATE, ScenarioTest
 from fake_camera import BELL_COUNT, SCREEN, SCREEN_OFF, SLEEPING, WIFI
 
 
@@ -10,7 +10,7 @@ class Awake(ScenarioTest):
         self.wait_awake()
         self.camera.set_word(BELL_COUNT, 1)
         event = self.broker.wait_publish(DOORBELL)[0]
-        self.assertEqual((PRESS, 1, False), (event.payload, event.qos, event.retain))
+        self.assertEqual((RING, 1, False), (event.payload, event.qos, event.retain))
         self.pause()
         self.assertEqual(1, len(self.broker.publishes(DOORBELL)))
         self.assertEqual("1\n", self.camera.read("tmp/cp4-mqtt.bell-sent"))

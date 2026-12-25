@@ -1,7 +1,7 @@
 import json
 import time
 
-from common import (AWAKE, COUNTER, DISCOVERY, DOORBELL, HOME, KEYS, MOTION, PRESS, STATE,
+from common import (AWAKE, COUNTER, DISCOVERY, DOORBELL, HOME, KEYS, MOTION, PRESS, RING, STATE,
                     THRESHOLD, VOLUME, ScenarioTest, golden)
 from fake_camera import BAT_TS, SERIAL
 
@@ -20,7 +20,7 @@ class Boot(ScenarioTest):
                          [o for o in order if o[1] not in (VOLUME + "/state", THRESHOLD + "/state")][:7])
         event, discovery, state, awake = (self.broker.publishes(t)[0]
                                           for t in (DOORBELL, DISCOVERY, STATE, AWAKE))
-        self.assertEqual((PRESS, 1, False), (event.payload, event.qos, event.retain))
+        self.assertEqual((RING, 1, False), (event.payload, event.qos, event.retain))
         self.assertEqual((golden("discovery-no-upload.json"), 0, True),
                          (discovery.payload, discovery.qos, discovery.retain))
         document = json.loads(state.payload)

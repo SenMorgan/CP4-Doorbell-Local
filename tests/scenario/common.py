@@ -24,6 +24,7 @@ VOLUME = "cp4-doorbell/talk_volume"
 THRESHOLD = "cp4-doorbell/talk_voice_threshold"
 EVENTS = (DOORBELL, HOME, MOTION)
 PRESS = '{"event_type":"press"}'
+RING = '{"event_type":"ring"}'             # the type Home Assistant requires of a doorbell
 KEYS = ["wake_reason", "battery", "temperature", "charging", "charger_connected", "power_source",
         "charge_state", "night_mode", "screen", "wifi_signal", "talking", "clip_upload", "last_clip"]
 

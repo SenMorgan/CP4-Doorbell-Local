@@ -11,7 +11,7 @@ topics are below `cp4-doorbell/`.
 
 | Entity (`<platform>.cp4_doorbell_…`) | Type | Topic | Notes |
 |---|---|---|---|
-| `doorbell` | event (`press`) | `doorbell/event` | Presses that wake the camera and presses while awake |
+| `doorbell` | event (`ring`) | `doorbell/event` | Presses that wake the camera and presses while awake |
 | `home_button` | event (`press`) | `home_button/event` | The button under the screen |
 | `motion` | event (`detected`) | `motion/event` | The PIR sensor woke the camera |
 | `awake` | binary_sensor | `awake/state` | Linux is up. `OFF` when the camera starts going to sleep; the broker's last will is the fallback, about 15 s later |
