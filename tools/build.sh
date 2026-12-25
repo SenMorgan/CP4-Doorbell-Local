@@ -16,6 +16,8 @@
 #   OUT           work/output folder on a Linux filesystem (default ~/cp4-local/build/out)
 # Nothing private is written inside this repository.
 set -euo pipefail
+# unsquashfs applies the umask: with 077 the vendor files would lose their modes in the image.
+umask 022
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 CP4_PRIVATE=${CP4_PRIVATE:-$HOME/cp4-local/keys}
@@ -63,6 +65,7 @@ python3 "$CP4RE/tools/dav.py" unpack "$CP4_BASE" "$OUT/unpacked" >/dev/null
 python3 "$CP4RE/tools/dav.py" unpack-app "$OUT/unpacked/app.img" "$OUT/app-root" >/dev/null
 ROOT=$OUT/app-root
 [ -f "$ROOT/initrun.sh" ] && [ -f "$ROOT/ezapp" ] || die "unexpected app filesystem layout"
+[ "$(stat -c %a "$ROOT/initrun.sh" "$ROOT/ezapp" | sort -u)" = 755 ] || die "the vendor files lost their modes"
 
 echo "== overlay"
 # The factory test tool t1 (~160 KB) is removed to make room in the 6 MiB app0.
