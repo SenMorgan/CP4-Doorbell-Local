@@ -16,7 +16,7 @@ topics are below `cp4-doorbell/`.
 | `motion` | event (`detected`) | `motion/event` | The PIR sensor woke the camera |
 | `awake` | binary_sensor | `awake/state` | Linux is up. `OFF` when the camera starts going to sleep; the broker's last will is the fallback, about 15 s later |
 | `wake_reason` | sensor (enum) | `state` | `home`, `doorbell`, `network`, `motion`, `other` |
-| `network_wakes_today` | sensor | `network_wakes_today/state` | `total_increasing`; the day changes at midnight of the camera clock |
+| `network_wakes_today` | sensor | `network_wakes_today/state` | `total_increasing`. Kept by the broker, so it survives reboots of the camera. Starts again at 1 with the first network wake after 00:00 UTC; until then it shows the previous count |
 | `battery`, `temperature` | sensor, %, °C | `state` | As reported by the power MCU |
 | `charging`, `charger_connected` | binary_sensor | `state` | |
 | `power_source` | sensor (enum) | `state` | `battery`, `usb` |
@@ -103,47 +103,6 @@ automation:
         data:
           message: Motion at the door
 ```
-
-## Upgrading from v4
-
-v5 changes every topic and `unique_id`. The entity ids stay (except motion, which is
-now `event.cp4_doorbell_motion` instead of a binary sensor), and so does their
-history, **if the v4 device is removed before the first v5 boot**. Otherwise the new
-entities get `_2` ids. Attributes of v4 are gone.
-
-The camera cannot be kept off the network (any motion wakes it, and v4 publishes its
-discovery again), so remove the old device in the minute the upgrade takes. Back up
-Home Assistant first.
-
-**Automations first:** the doorbell sends the event type `ring`, v4 sent `press`. An automation that
-checks the type must accept both before you flash, or the first ring goes unnoticed. Keep `press` as long
-as you may roll back.
-
-1. Create the broker login `cp4-doorbell` and build the v5 image
-   ([BUILD.md](BUILD.md)). Build a v4 image with a higher `CP4_FW_VERSION` too: it is
-   your rollback.
-2. Copy `tools/migrate_v4_to_v5.sh` to a shell that has `mosquitto_pub` and
-   `mosquitto_sub` (e.g. the SSH add-on), set `MQTT_USER` and `MQTT_PASSWORD_FILE` to
-   a login that may use both topic trees, and run
-   `./migrate_v4_to_v5.sh <SERIAL> save`.
-3. Put the image on the SD card, wake the camera and open **Local Upgrade**, without
-   confirming yet.
-4. `./migrate_v4_to_v5.sh <SERIAL> clear`, check that the device is gone from Home
-   Assistant, then `./migrate_v4_to_v5.sh <SERIAL> restore`.
-5. Confirm the upgrade, and while the camera writes the flash run
-   `./migrate_v4_to_v5.sh <SERIAL> clear` once more: a v4 service that started again
-   after the first `clear` has published its discovery and values again. Values of the sensors may appear only about 30 s after the
-   first boot (Home Assistant has to subscribe to the new topics first).
-6. Wake the camera if needed and check the entity ids. If one ends in `_2`, the old
-   device came back: remove the v5 discovery
-   (`mosquitto_pub -r -n -t homeassistant/device/cp4_doorbell/config`, with the same
-   login), run `clear`, and wake the camera. History is not lost.
-7. Assign the device to its area again, re-apply entity customisations, and change
-   automations that used `binary_sensor.cp4_doorbell_motion`, a `cp4/…` topic or an
-   attribute.
-
-Rollback: put the v4 image on the card, open Local Upgrade, run
-`./migrate_v4_to_v5.sh <SERIAL> rollback`, then confirm.
 
 ## Video
 
@@ -252,3 +211,8 @@ on our camera the Wi-Fi module stopped answering LAN wake packets after about
 - recording or preload on the go2rtc streams.
 
 Doorbell, Home button and motion wakes do not count against this budget.
+
+`Network wakes today` is an estimate, not the counter of the Wi-Fi module, which cannot be read.
+It counts the network wakes that started the camera, while the module counts wake packets, so the
+module can be ahead. After a complete loss of power the sensor keeps its count, although the module
+has probably started again from zero.

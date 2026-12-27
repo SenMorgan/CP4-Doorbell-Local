@@ -42,7 +42,7 @@ add-on `logins`. Its password goes into `mqtt.pass.cp4-doorbell`.
 `device.env` is sourced as a shell script. `tools/check_env.sh`, which `build.sh`
 runs first, accepts only plain values: letters, digits, `_` and `-` in `CP4_SERIAL`;
 `CP4_MQTT_HOST` is an IPv4 address (the camera resolves no names);
-`CP4_FW_VERSION` is three numbers, e.g. `5.3.20`, and counts your flashes: it is not
+`CP4_FW_VERSION` is three numbers, e.g. `5.3.20`, at most 8 characters, and counts your flashes: it is not
 the project version.
 
 For a second camera set `CP4_INSTANCE`, e.g. `garden`: the slug becomes
@@ -111,15 +111,7 @@ empty. The room left before the next block is much smaller than `partition_free`
 
 `tools/build.sh bin` only compiles the two binaries, with the default identity.
 
-`make test` runs the host tests (gcc with sanitizers, Python 3): the pure units, the
-real `cp4-mqtt` against a scripted broker and a fake file tree, the input checks and
-the migration script. The contract tests against Home Assistant core come from
-[HA-Device-Kit](https://github.com/SenMorgan/HA-Device-Kit) `v1.0.0`:
-
-```sh
-docker build -t hakit-contract:1.0.0 <HA-Device-Kit>/contract
-docker run --rm -v "${PWD}:/work" -w /work hakit-contract:1.0.0 pytest contract -q
-```
+Tests: [DEVELOPMENT.md](DEVELOPMENT.md).
 
 ## 4. Before the SD card
 
@@ -132,19 +124,18 @@ All without the camera. Unpack the app partition of `custom.dav` with cp4re for 
   commit you mean to flash (without `CP4_INSTANCE`), and `cp4-video` is the one you
   expect.
 - [ ] 3. Against the app of the running image (`diff -rq`, and file modes): only the
-  intended files differ. From v4: `cp4-mqtt`, `cp4/mqtt.pass` and the login argument
-  in `initrun.sh`. `cmp` the packed `cp4/mqtt.pass` with your password file, without
+  intended files differ. `cmp` the packed `cp4/mqtt.pass` with your password file, without
   printing it. Binaries 755, files in `cp4/` 600, `sh -n initrun.sh` passes, no CR,
   no `t1`.
 - [ ] 4. All other components are identical to those of the running image.
-- [ ] 5. A rollback image (previous source and login, higher `CP4_FW_VERSION`)
-  passed the same checks. Keep the running image and the official package too.
+- [ ] 5. If the camera already runs an image of yours: a rollback image (its source and
+  private files, higher `CP4_FW_VERSION`) passed the same checks. Keep the running image
+  and the official package too.
 - [ ] 6. The broker accepts the login `cp4-doorbell` with the first line of that
   exact password file, and lets it publish and subscribe on `cp4-doorbell/#` and
   `homeassistant/device/cp4_doorbell/config`.
 - [ ] 7. Home Assistant: backup made; automations that read these entities cope with
-  *unknown*, motion automations use the event entity, and doorbell automations accept
-  the event types `press` and `ring`.
+  *unknown*, and doorbell automations use the event type `ring`.
 - [ ] 8. The file on the card is complete (next section, step 1).
 
 ## 5. Flash
@@ -165,8 +156,8 @@ Details and recovery notes: cp4re
    If you copy over SSH instead: Linux on the camera is powered off without
    unmounting, and an MD5 taken right after the copy is read from memory. Run `sync`,
    then compare size and MD5 again **in a later wake** before you start the upgrade.
-2. On the touchscreen, start **Local Upgrade**. Keep the camera powered and
-   leave the card in until it reports completion.
+2. On the touchscreen, tap the **cog icon → Firmware → Local Upgrade → Confirm**.
+   Keep the camera powered and leave the card in until it reports completion.
 3. The camera reboots by itself. If instead the screen freezes after the
    upgrade reports completion, power-cycle it. Never cut power during the
    write.
@@ -183,7 +174,10 @@ appears:
 - check that the broker accepts the login `cp4-doorbell` with the password from
   `mqtt.pass.cp4-doorbell`: the broker log shows refused logins.
 
+The event that causes the very first wake is not shown, because Home Assistant does not know the
+device yet. Sensor values may appear only about 30 s after the first boot.
+
 Rollback works the same way, with your previous image or the official
-package, as long as the camera still boots to its touchscreen UI: Local
-Upgrade needs it. That is why the services start in the background after the
-vendor apps, and a failing service does not stop the UI.
+package, as long as the camera still boots to its touchscreen UI: the
+menu (cog icon → Firmware → Local Upgrade → Confirm) needs it. That is why the services
+start in the background after the vendor apps, and a failing service does not stop the UI.
